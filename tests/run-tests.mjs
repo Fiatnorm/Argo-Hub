@@ -1365,7 +1365,7 @@ describe('Worker integration tests (AGH / Argo-Hub)', () => {
     assert.ok(idxStatus > 0 && idxConfig > idxStatus && idxSubs > idxConfig);
     assert.ok(html.includes('href="https://github.com/Fiatnorm/Argo-Hub"'));
     assert.ok(html.includes('>GitHub</span>'));
-    assert.ok(html.includes('href="https://github.com/Fiatnorm/Argo-Hub/blob/main/LICENSE"'));
+    assert.ok(html.includes('href="https://raw.githubusercontent.com/Fiatnorm/Argo-Hub/refs/heads/main/LICENSE"'));
     assert.ok(html.includes('>License</span>'));
 
     // Verify redundant badges/captions from screenshot 3 are removed
