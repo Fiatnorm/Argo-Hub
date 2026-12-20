@@ -1,0 +1,14 @@
+{
+  "name": "argo-hub",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Argo-Hub (AGH) Preferred Node Subscription Center for Cloudflare Workers / Pages",
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node --test tests/run-tests.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

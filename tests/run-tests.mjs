@@ -1,0 +1,1462 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+  DEFAULT_SUB_CONVERTER_BACKENDS,
+  DEFAULTS,
+  resolveConfig,
+  validateRawNodeUrl,
+} from '../src/config.js';
+import {
+  clearRemoteTextCache,
+  decodeResponseText,
+  fetchRemoteText,
+  parsePreferredIPList,
+  parseDomainList,
+} from '../src/ip-parser.js';
+import {
+  allocatePreferredIPs,
+  buildBalancedDomainPool,
+} from '../src/allocator.js';
+import {
+  base64DecodeUtf8,
+  base64EncodeUtf8,
+  buildNodeUri,
+  buildRedactionContext,
+  parseNodeUri,
+  parseRawNodeList,
+  redactNode,
+  restoreRedactedJsonValue,
+  restoreRedactedString,
+} from '../src/protocols.js';
+import {
+  buildSubconverterUrl,
+  checkSubconverterBackend,
+  detectAdaptiveFormat,
+  isSubconverterClientRequest,
+  patchClashConfig,
+  patchSingboxConfig,
+  resolveAvailableSubconverterBackend,
+} from '../src/subconverter.js';
+import { generateQRMatrix, generateQRSvg } from '../src/qrcode.js';
+import { createWorkerHandler } from '../src/index.js';
+
+// Deterministic PRNG (mulberry32) for reproducible tests
+function createRng(seed = 42) {
+  let s = seed >>> 0;
+  return () => {
+    s += 0x6d2b79f5;
+    let t = Math.imul(s ^ (s >>> 15), 1 | s);
+    t ^= t + Math.imul(t ^ (t >>> 7), 61 | t);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// In-memory mock Cloudflare KV namespace
+function createMockKV(initial = {}) {
+  const store = new Map(Object.entries(initial));
+  return {
+    async get(key) {
+      return store.has(key) ? store.get(key) : null;
+    },
+    async put(key, value) {
+      store.set(key, String(value));
+    },
+    async delete(key) {
+      store.delete(key);
+    },
+    _dump() {
+      return Object.fromEntries(store.entries());
+    },
+  };
+}
+
+// Protocol samples matching AGS / AGX raw node formats
+const SAMPLE_VLESS_WS =
+  'vless://11111111-2222-4333-8444-555555555555@www.wto.org:443?encryption=none&security=tls&sni=agx-test.example.org&fp=chrome&insecure=0&allowInsecure=0&type=ws&host=agx-test.example.org&path=%2Fagx-vl%3Fed%3D2560&packetEncoding=xudp#AGX-Vl';
+
+const SAMPLE_VLESS_XHTTP =
+  'vless://11111111-2222-4333-8444-555555555555@www.wto.org:443?encryption=none&security=tls&sni=agx-test.example.org&fp=chrome&alpn=h2%2Chttp%2F1.1&type=xhttp&host=agx-test.example.org&path=%2Fagx-xh&mode=packet-up&extra=%7B%22xPaddingBytes%22%3A%22100-1000%22%7D#AGX-Xh';
+
+const SAMPLE_TROJAN_WS =
+  'trojan://11111111-2222-4333-8444-555555555555@www.wto.org:443?security=tls&sni=agx-test.example.org&fp=chrome&insecure=0&allowInsecure=0&type=ws&host=agx-test.example.org&path=%2Fagx-tr%3Fed%3D2560#AGX-Tr';
+
+const SAMPLE_VMESS_OBJ = {
+  v: '2',
+  ps: 'AGS-Vm-日本',
+  add: 'www.wto.org',
+  port: '443',
+  id: '11111111-2222-4333-8444-555555555555',
+  aid: '0',
+  scy: 'aes-128-gcm',
+  net: 'ws',
+  type: 'none',
+  host: 'agx-test.example.org',
+  path: '/agx-vm?ed=2560',
+  tls: 'tls',
+  sni: 'agx-test.example.org',
+  fp: 'chrome',
+  alpn: '',
+  packetEncoding: 'xudp',
+};
+const SAMPLE_VMESS_WS = `vmess://${base64EncodeUtf8(JSON.stringify(SAMPLE_VMESS_OBJ))}`;
+
+const SAMPLE_SS_WS =
+  'ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNToxMTExMTExMS0yMjIyLTQzMzMtODQ0NC01NTU1NTU1NTU1NTU=@www.wto.org:443?plugin=v2ray-plugin%3Bmux%3D0%3Bmode%3Dwebsocket%3Bhost%3Dagx-test.example.org%3Bpath%3D%2Fagx-sh%3Btls%3Dtrue%3Bservername%3Dagx-test.example.org%3Bskip-cert-verify%3Dfalse#AGX-Sh';
+
+describe('RAW_NODE_URL validation (no /raw suffix check)', () => {
+  it('accepts any single valid http(s) URL regardless of pathname', () => {
+    assert.equal(
+      validateRawNodeUrl('https://node.example.com/uuid-123/raw'),
+      'https://node.example.com/uuid-123/raw'
+    );
+    assert.equal(
+      validateRawNodeUrl('https://node.example.com/my-nodes.txt'),
+      'https://node.example.com/my-nodes.txt'
+    );
+    assert.equal(
+      validateRawNodeUrl('https://node.example.com/custom/endpoint?k=v'),
+      'https://node.example.com/custom/endpoint?k=v'
+    );
+  });
+
+  it('rejects empty, non-http(s), and multi-URL inputs', () => {
+    for (const bad of [
+      '',
+      'ftp://node.example.com/nodes',
+      'https://node.example.com/a\nhttps://other.com/b',
+      'https://node.example.com/a,https://other.com/b',
+      'not-a-url',
+    ]) {
+      assert.throws(() => validateRawNodeUrl(bad), `Should reject: ${bad}`);
+    }
+  });
+
+  it('detects non-raw content formats (html, clash-yaml, json, base64)', () => {
+    assert.equal(parseRawNodeList('<!doctype html><html></html>').detectedFormat, 'html');
+    assert.equal(parseRawNodeList('proxies:\n  - name: test\n').detectedFormat, 'clash-yaml');
+    assert.equal(parseRawNodeList('{"outbounds":[]}').detectedFormat, 'json');
+    assert.equal(
+      parseRawNodeList(base64EncodeUtf8(SAMPLE_VLESS_WS)).detectedFormat,
+      'base64'
+    );
+    assert.equal(parseRawNodeList(SAMPLE_VLESS_WS).detectedFormat, 'raw');
+  });
+});
+
+describe('Preferred IP & Domain parsing (no non-TLS port filtering)', () => {
+  it('keeps custom/high ports and former non-TLS ports while rejecting invalid ports', () => {
+    const input = `
+      # header comment
+      // slash comment
+
+      104.16.1.1#Default-443
+      104.16.1.2:2053#JP
+      104.16.1.3:80#Keep-80
+      104.16.1.4:8080#Keep-8080
+      104.16.1.5:12345#High-Port
+      104.16.1.6:54321#Very-High-Port
+      104.16.1.7:65535#Max-Port
+      104.16.1.8:0#Invalid-Zero
+      104.16.1.9:65536#Invalid-Too-High
+      cf.example.com#Domain-Default-443
+      cf.example.com:30001#Domain-High-Port
+      2606:4700::1#Bare-IPv6
+      [2606:4700::2]:28443#Bracketed-IPv6-High
+      104.16.1.1:443#Duplicate-Default-443
+    `;
+    const { entries, stats } = parsePreferredIPList(input);
+    assert.equal(entries.length, 11);
+    assert.equal(stats.duplicateSkipped, 1);
+    assert.equal(stats.invalidSkipped, 2);
+    assert.equal(Object.prototype.hasOwnProperty.call(stats, 'nonTlsFiltered'), false);
+
+    assert.ok(entries.some((e) => e.host === '104.16.1.3' && e.port === 80));
+    assert.ok(entries.some((e) => e.host === '104.16.1.5' && e.port === 12345));
+    assert.ok(entries.some((e) => e.host === '104.16.1.7' && e.port === 65535));
+    const ipv6High = entries.find((e) => e.host === '2606:4700::2');
+    assert.ok(ipv6High);
+    assert.equal(ipv6High.uriHost, '[2606:4700::2]');
+    assert.equal(ipv6High.port, 28443);
+  });
+
+  it('parses custom SNI/Host domain list cleanly', () => {
+    const { domains } = parseDomainList(`
+      # domains
+      a.example.com#primary
+      https://B.example.com/path
+      c.example.com
+      a.example.com
+      invalid domain with spaces
+    `);
+    assert.deepEqual(domains, ['a.example.com', 'b.example.com', 'c.example.com']);
+  });
+
+  it('expands wildcard * domains randomly to valid hostnames', () => {
+    const { entries, stats } = parsePreferredIPList(
+      `
+      *.cf.example.com:2053#Wild1
+      cdn-*.example.com#Wild2
+      `,
+      { rng: createRng(11) }
+    );
+    assert.equal(entries.length, 2);
+    assert.equal(stats.invalidSkipped, 0);
+    assert.match(entries[0].host, /^[a-z0-9]{3,15}\.cf\.example\.com$/);
+    assert.equal(entries[0].port, 2053);
+    assert.match(entries[1].host, /^cdn-[a-z0-9]{3,15}\.example\.com$/);
+    assert.equal(entries[1].port, 443);
+  });
+
+  it('parses Chinese and English CloudflareST CSV lists without filtering non-TLS ports', () => {
+    const zhCsv = [
+      'IP地址,端口,TLS,数据中心,国家',
+      '"104.16.2.1",443,true,SJC,US',
+      '104.16.2.2,80,false,HKG,HK',
+      '2606:4700::99,24433,true,NRT,JP',
+      '104.16.2.1,443,true,SJC,US',
+    ].join('\n');
+    const zhRes = parsePreferredIPList(zhCsv);
+    assert.equal(zhRes.entries.length, 3);
+    assert.equal(zhRes.stats.duplicateSkipped, 1);
+    assert.ok(zhRes.entries.some((e) => e.host === '104.16.2.2' && e.port === 80));
+    const v6 = zhRes.entries.find((e) => e.host === '2606:4700::99');
+    assert.ok(v6);
+    assert.equal(v6.uriHost, '[2606:4700::99]');
+    assert.equal(v6.port, 24433);
+
+    const enCsv = [
+      'IP Address,Delay,Download Speed',
+      '172.67.1.10,45,30.5',
+      '172.67.1.11,60,22.1',
+    ].join('\n');
+    const enRes = parsePreferredIPList(enCsv);
+    assert.equal(enRes.entries.length, 2);
+    assert.equal(enRes.entries[0].host, '172.67.1.10');
+    assert.equal(enRes.entries[0].port, 443);
+  });
+
+  it('auto-detects UTF-8 and GBK response bytes', () => {
+    const utf8Text = '104.16.1.1:443#香港优选';
+    const utf8Buf = new TextEncoder().encode(utf8Text).buffer;
+    assert.equal(decodeResponseText(utf8Buf, 'text/plain; charset=utf-8'), utf8Text);
+
+    // GBK bytes for "#电信" -> 0x23, 0xB5, 0xE7, 0xD0, 0xC5
+    const gbkBytes = new Uint8Array([
+      ...new TextEncoder().encode('104.16.1.2:443'),
+      0x23, 0xb5, 0xe7, 0xd0, 0xc5,
+    ]);
+    const gbkDecoded = decodeResponseText(gbkBytes.buffer, 'text/plain; charset=gbk');
+    assert.equal(gbkDecoded, '104.16.1.2:443#电信');
+  });
+
+  it('rejects malformed IPv6 literals and oversized remote responses', async () => {
+    const { entries, stats } = parsePreferredIPList(':::\n1:2:3:4:5:6:7:8:9\n1::2::3\n[2606:4700::1]:443\n');
+    assert.equal(entries.length, 1);
+    assert.equal(stats.invalidSkipped, 3);
+    assert.equal(entries[0].host, '2606:4700::1');
+
+    const bigFetch = async () =>
+      new Response('ok', {
+        status: 200,
+        headers: { 'content-length': String(6 * 1024 * 1024) },
+      });
+    await assert.rejects(
+      () => fetchRemoteText('https://origin.example.com/huge', 'RAW_NODE_URL', bigFetch),
+      /上限 5MB/
+    );
+  });
+
+  it('coalesces in-flight fetches, caches briefly, skips caching errors, and clears on invalidation', async () => {
+    let calls = 0;
+    let shouldFail = false;
+    const mockCacheFetch = async (url) => {
+      calls += 1;
+      await new Promise((r) => setTimeout(r, 15));
+      if (shouldFail) return new Response('boom', { status: 502 });
+      return new Response(`body-${calls}-${url}`, { status: 200 });
+    };
+
+    // Concurrent calls coalesce into 1 upstream request
+    const [a, b] = await Promise.all([
+      fetchRemoteText('https://origin.example.com/list', 'LIST', mockCacheFetch, 5000, { cacheTtlMs: 20000 }),
+      fetchRemoteText('https://origin.example.com/list', 'LIST', mockCacheFetch, 5000, { cacheTtlMs: 20000 }),
+    ]);
+    assert.equal(calls, 1);
+    assert.equal(a, b);
+
+    // Subsequent call hits TTL cache
+    const c = await fetchRemoteText('https://origin.example.com/list', 'LIST', mockCacheFetch, 5000, { cacheTtlMs: 20000 });
+    assert.equal(calls, 1);
+    assert.equal(c, a);
+
+    // Cache invalidation forces refetch
+    clearRemoteTextCache(mockCacheFetch);
+    const d = await fetchRemoteText('https://origin.example.com/list', 'LIST', mockCacheFetch, 5000, { cacheTtlMs: 20000 });
+    assert.equal(calls, 2);
+    assert.notEqual(d, a);
+
+    // Errors are never cached
+    shouldFail = true;
+    await assert.rejects(
+      () => fetchRemoteText('https://origin.example.com/err', 'ERR', mockCacheFetch, 5000, { cacheTtlMs: 20000 }),
+      /502/
+    );
+    shouldFail = false;
+    const recovered = await fetchRemoteText('https://origin.example.com/err', 'ERR', mockCacheFetch, 5000, { cacheTtlMs: 20000 });
+    assert.equal(calls, 4);
+    assert.ok(recovered.includes('body-4-'));
+
+    // Short TTL expires cleanly
+    const e1 = await fetchRemoteText('https://origin.example.com/ttl', 'TTL', mockCacheFetch, 5000, { cacheTtlMs: 20 });
+    await new Promise((r) => setTimeout(r, 35));
+    const e2 = await fetchRemoteText('https://origin.example.com/ttl', 'TTL', mockCacheFetch, 5000, { cacheTtlMs: 20 });
+    assert.notEqual(e1, e2);
+    assert.equal(calls, 6);
+  });
+});
+
+describe('Allocation, naming, sorting & balanced SNI pool', () => {
+  const makeNodes = (names) => names.map((remark) => ({ remark }));
+  const makeIps = (count) =>
+    Array.from({ length: count }, (_, i) => ({
+      host: `104.16.0.${i + 1}`,
+      uriHost: `104.16.0.${i + 1}`,
+      port: 443,
+    }));
+
+  it('M >= N: floor(M/N) base, random distinct remainder, sorted by original node & -01..-NN', () => {
+    const nodes = makeNodes(['AGS-Vl', 'AGS-Vm', 'AGS-Tr']);
+    const ips = makeIps(8);
+    const plan = allocatePreferredIPs(nodes, ips, createRng(123));
+
+    assert.equal(plan.length, 8);
+    assert.ok(plan.every((p) => p.usedPreferred));
+
+    const counts = new Map();
+    for (const item of plan) {
+      const name = item.node.remark;
+      counts.set(name, (counts.get(name) || 0) + 1);
+      const expectedSeq = String(counts.get(name)).padStart(2, '0');
+      assert.equal(item.remark, `${name}-${expectedSeq}`);
+    }
+
+    assert.deepEqual([...counts.values()].sort((a, b) => a - b), [2, 3, 3]);
+    const rank = { 'AGS-Vl': 0, 'AGS-Vm': 1, 'AGS-Tr': 2 };
+    let lastIdx = -1;
+    for (const p of plan) {
+      assert.ok(rank[p.node.remark] >= lastIdx);
+      lastIdx = rank[p.node.remark];
+    }
+  });
+
+  it('M < N: random M distinct nodes get IP + -01, remaining N-M keep original address & name', () => {
+    const nodes = makeNodes(['N1', 'N2', 'N3', 'N4', 'N5']);
+    const ips = makeIps(2);
+    const plan = allocatePreferredIPs(nodes, ips, createRng(99));
+
+    assert.equal(plan.length, 5);
+    assert.equal(plan.filter((p) => p.usedPreferred).length, 2);
+    assert.equal(plan.filter((p) => !p.usedPreferred).length, 3);
+  });
+
+  it('balanced domain pool guarantees |count(a) - count(b)| <= 1', () => {
+    const domains = ['d1.example.com', 'd2.example.com', 'd3.example.com'];
+    const pool = buildBalancedDomainPool(domains, 11, createRng(7));
+    assert.equal(pool.length, 11);
+    const freq = new Map();
+    for (const d of pool) freq.set(d, (freq.get(d) || 0) + 1);
+    const values = [...freq.values()];
+    assert.ok(Math.max(...values) - Math.min(...values) <= 1);
+  });
+});
+
+describe('All 5 protocol parsers & mutators', () => {
+  const targetV4 = { host: '104.16.10.20', uriHost: '104.16.10.20', port: 24433 };
+  const targetV6 = { host: '2606:4700::6810', uriHost: '[2606:4700::6810]', port: 8443 };
+  const customDomain = 'cdn.mycustom.org';
+
+  it('vless+ws: replaces address/port (including high port), sni, host, remark', () => {
+    const node = parseNodeUri(SAMPLE_VLESS_WS);
+    assert.equal(node.protocol, 'vless+ws');
+    const out = buildNodeUri(node, targetV4, 'AGX-Vl-01', customDomain);
+    assert.ok(out.startsWith('vless://11111111-2222-4333-8444-555555555555@104.16.10.20:24433?'));
+    assert.ok(out.includes('sni=cdn.mycustom.org'));
+    assert.ok(out.includes('host=cdn.mycustom.org'));
+    assert.ok(out.includes('path=%2Fagx-vl%3Fed%3D2560'));
+    assert.ok(out.endsWith('#AGX-Vl-01'));
+  });
+
+  it('vless+xhttp: preserves type=xhttp, mode, alpn, extra', () => {
+    const node = parseNodeUri(SAMPLE_VLESS_XHTTP);
+    assert.equal(node.protocol, 'vless+xhttp');
+    const out = buildNodeUri(node, targetV6, 'AGX-Xh-01', customDomain);
+    assert.ok(out.includes('@[2606:4700::6810]:8443?'));
+    assert.ok(out.includes('type=xhttp'));
+    assert.ok(out.includes('mode=packet-up'));
+    assert.ok(out.includes('extra=%7B%22xPaddingBytes%22%3A%22100-1000%22%7D'));
+    assert.ok(out.endsWith('#AGX-Xh-01'));
+  });
+
+  it('trojan+ws: replaces address/port, sni, host, remark', () => {
+    const node = parseNodeUri(SAMPLE_TROJAN_WS);
+    assert.equal(node.protocol, 'trojan+ws');
+    const out = buildNodeUri(node, targetV4, 'AGX-Tr-02', customDomain);
+    assert.ok(out.startsWith('trojan://11111111-2222-4333-8444-555555555555@104.16.10.20:24433?'));
+    assert.ok(out.endsWith('#AGX-Tr-02'));
+  });
+
+  it('vmess+ws: unbracketed IPv6 add, UTF-8 remark, sni & host updated', () => {
+    const node = parseNodeUri(SAMPLE_VMESS_WS);
+    assert.equal(node.protocol, 'vmess+ws');
+    const out = buildNodeUri(node, targetV6, 'AGS-Vm-日本-01', customDomain);
+    const decoded = JSON.parse(base64DecodeUtf8(out.slice('vmess://'.length)));
+    assert.equal(decoded.add, '2606:4700::6810');
+    assert.equal(decoded.port, '8443');
+    assert.equal(decoded.sni, customDomain);
+    assert.equal(decoded.host, customDomain);
+    assert.equal(decoded.ps, 'AGS-Vm-日本-01');
+  });
+
+  it('ss+ws: rewrites both host and servername inside v2ray-plugin', () => {
+    const node = parseNodeUri(SAMPLE_SS_WS);
+    assert.equal(node.protocol, 'ss+ws');
+    const out = buildNodeUri(node, targetV4, 'AGX-Sh-01', customDomain);
+    const pluginMatch = out.match(/plugin=([^&#]+)/);
+    assert.ok(pluginMatch);
+    assert.equal(
+      decodeURIComponent(pluginMatch[1]),
+      'v2ray-plugin;mux=0;mode=websocket;host=cdn.mycustom.org;path=/agx-sh;tls=true;servername=cdn.mycustom.org;skip-cert-verify=false'
+    );
+  });
+});
+
+describe('Subconverter probe, fallback & QR generator', () => {
+  it('falls back to https://url.v1.mk when preferred and api.v1.mk are down', async () => {
+    const mockFetch = async (url) => {
+      if (url.startsWith('https://dead.example.com/version')) {
+        return new Response('down', { status: 502 });
+      }
+      if (url.startsWith('https://api.v1.mk/version')) {
+        return new Response('<html>error</html>', { status: 200 });
+      }
+      if (url.startsWith('https://url.v1.mk/version')) {
+        return new Response('subconverter v0.9.0 backend', { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const result = await resolveAvailableSubconverterBackend('https://dead.example.com', {
+      fetchImpl: mockFetch,
+    });
+    assert.equal(result.ok, true);
+    assert.equal(result.backend, 'https://url.v1.mk');
+    assert.equal(result.usedFallback, true);
+    assert.equal(result.checks.length, 3);
+  });
+
+  it('selects lowest-latency default backend automatically when preferredBackend is empty', async () => {
+    const mockFetch = async (url) => {
+      if (url.startsWith('https://api.v1.mk/version')) {
+        await new Promise((r) => setTimeout(r, 40));
+        return new Response('subconverter v0.9.0 api', { status: 200 });
+      }
+      if (url.startsWith('https://url.v1.mk/version')) {
+        await new Promise((r) => setTimeout(r, 5));
+        return new Response('subconverter v0.9.0 url', { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const result = await resolveAvailableSubconverterBackend('', { fetchImpl: mockFetch });
+    assert.equal(result.ok, true);
+    assert.equal(result.backend, 'https://url.v1.mk');
+    assert.equal(result.usedFallback, false);
+    assert.equal(result.checks.length, 2);
+  });
+
+  it('detects Clash, Sing-Box, Base64 clients and blocks subconverter loops on /auto', () => {
+    assert.equal(detectAdaptiveFormat('clash-verge/v1.7.7'), 'clash');
+    assert.equal(detectAdaptiveFormat('Mihomo/1.18.0'), 'clash');
+    assert.equal(detectAdaptiveFormat('sing-box 1.9.0'), 'sing-box');
+    assert.equal(detectAdaptiveFormat('SFA/1.9.0'), 'sing-box');
+    assert.equal(detectAdaptiveFormat('v2rayN/6.50'), 'base64');
+
+    // Anti-loop detection
+    assert.equal(isSubconverterClientRequest('Subconverter for clash v0.9.0'), true);
+    assert.equal(detectAdaptiveFormat('Subconverter for clash v0.9.0'), 'base64');
+    assert.equal(detectAdaptiveFormat('CF-Workers-SUB/1.0 clash'), 'base64');
+    assert.equal(
+      detectAdaptiveFormat('ClashMeta/1.18', new Headers({ 'subconverter-request': '1' })),
+      'base64'
+    );
+    assert.equal(
+      detectAdaptiveFormat('sing-box/1.12', { 'Subconverter-Version': '0.9.0' }),
+      'base64'
+    );
+  });
+
+  it('includes udp=true, expand=true, and redact=1 by default in buildSubconverterUrl', async () => {
+    const urlStr = await buildSubconverterUrl({
+      origin: 'https://worker.test',
+      target: 'clash',
+      config: {
+        key: 'tok',
+        subConverterBackend: 'https://api.v1.mk',
+        subConverterConfig: DEFAULTS.SUB_CONVERTER_CONFIG,
+      },
+    });
+    const parsed = new URL(urlStr);
+    assert.equal(parsed.searchParams.get('udp'), 'true');
+    assert.equal(parsed.searchParams.get('expand'), 'true');
+    const cbUrl = new URL(parsed.searchParams.get('url'));
+    assert.equal(cbUrl.searchParams.get('redact'), '1');
+
+    // Empty subConverterBackend falls back to default backend instead of relative URL
+    const autoUrl = await buildSubconverterUrl({
+      origin: 'https://worker.test',
+      target: 'clash',
+      config: {
+        key: 'tok',
+        subConverterBackend: '',
+        subConverterConfig: DEFAULTS.SUB_CONVERTER_CONFIG,
+      },
+    });
+    assert.ok(autoUrl.startsWith(`${DEFAULT_SUB_CONVERTER_BACKENDS[0]}/sub?`));
+
+    const emptyCheck = await checkSubconverterBackend('');
+    assert.equal(emptyCheck.ok, false);
+    assert.equal(emptyCheck.backend, '');
+  });
+
+  it('hot-patches Clash YAML (mode: Rule -> rule and base dns block injection)', () => {
+    const patched = patchClashConfig('mode: Rule\nproxies:\n  - name: n1\n');
+    assert.ok(patched.includes('mode: rule'));
+    assert.ok(!patched.includes('mode: Rule'));
+    assert.ok(/^dns:\n\s+enable: true/m.test(patched));
+
+    // Existing dns: block must not be duplicated
+    const withDns = 'mode: Rule\ndns:\n  enable: false\nproxies:\n  - name: n1\n';
+    const patchedExisting = patchClashConfig(withDns);
+    assert.equal((patchedExisting.match(/^dns:/gm) || []).length, 1);
+    assert.ok(patchedExisting.includes('mode: rule'));
+    assert.ok(patchedExisting.includes('enable: false'));
+  });
+
+  it('redacts and restores node credentials, domains, and paths across all 5 protocols', () => {
+    const nodes = [
+      SAMPLE_VLESS_WS,
+      SAMPLE_VLESS_XHTTP,
+      SAMPLE_TROJAN_WS,
+      SAMPLE_VMESS_WS,
+      SAMPLE_SS_WS,
+    ].map((uri) => parseNodeUri(uri));
+    const ss2022 = parseNodeUri(
+      `ss://${base64EncodeUtf8('2022-blake3-aes-128-gcm:k3Y123456789012345678==')}@www.wto.org:443?plugin=v2ray-plugin%3Bmode%3Dwebsocket%3Bhost%3Dss22.secret.org%3Bpath%3D%2Fsecret-ss22%3Bservername%3Dss22.secret.org#SS22`
+    );
+    const allNodes = [...nodes, ss2022];
+    const ctx = buildRedactionContext(allNodes, ['custom.secret.org']);
+    const target = { host: '104.16.1.1', uriHost: '104.16.1.1', port: 443 };
+
+    const redactedUris = allNodes.map((n, idx) =>
+      buildNodeUri(redactNode(n, ctx), target, `Node-${idx}`)
+    );
+    const joined = redactedUris.join('\n');
+    // Real secrets must NOT appear anywhere in redacted callback URIs
+    assert.ok(!joined.includes('11111111-2222-4333-8444-555555555555'));
+    assert.ok(!joined.includes('agx-test.example.org'));
+    assert.ok(!joined.includes('agx-vl'));
+    assert.ok(!joined.includes('agx-xh'));
+    assert.ok(!joined.includes('agx-tr'));
+    assert.ok(!joined.includes('agx-vm'));
+    assert.ok(!joined.includes('agx-sh'));
+    assert.ok(!joined.includes('k3Y123456789012345678=='));
+    assert.ok(!joined.includes('ss22.secret.org'));
+    // Early-data param ?ed=2560 stays preserved for subconverter
+    assert.ok(joined.includes('%3Fed%3D2560'));
+
+    // Restore in Clash YAML string (decoded fields + raw SS URI userInfo)
+    const phSs22Key = ctx.secretToPlaceholder.get('k3Y123456789012345678==');
+    const fakeYaml = [
+      ...redactedUris.map((u, i) => `  - name: n${i}\n    raw: "${u}"`),
+      `  - name: ss22-decoded\n    cipher: 2022-blake3-aes-128-gcm\n    password: "${phSs22Key}"`,
+    ].join('\n');
+    const restoredYaml = restoreRedactedString(fakeYaml, ctx);
+    assert.ok(restoredYaml.includes('agx-test.example.org'));
+    assert.ok(restoredYaml.includes('11111111-2222-4333-8444-555555555555'));
+    assert.ok(restoredYaml.includes('agx-vl'));
+    assert.ok(restoredYaml.includes('password: "k3Y123456789012345678=="'));
+    assert.ok(
+      restoredYaml.includes(
+        base64EncodeUtf8('2022-blake3-aes-128-gcm:k3Y123456789012345678==')
+      )
+    );
+
+    // Restore in parsed Sing-Box JSON
+    const phUuid = ctx.secretToPlaceholder.get('11111111-2222-4333-8444-555555555555');
+    const phDomain = ctx.domainToPlaceholder.get('agx-test.example.org');
+    const phPath = ctx.pathToPlaceholder.get('/agx-vl');
+    const restoredObj = restoreRedactedJsonValue(
+      {
+        outbounds: [
+          {
+            type: 'vless',
+            uuid: phUuid,
+            tls: { server_name: phDomain },
+            transport: { path: phPath, headers: { Host: phDomain } },
+          },
+        ],
+      },
+      ctx
+    );
+    assert.equal(restoredObj.outbounds[0].uuid, '11111111-2222-4333-8444-555555555555');
+    assert.equal(restoredObj.outbounds[0].tls.server_name, 'agx-test.example.org');
+    assert.equal(restoredObj.outbounds[0].transport.path, '/agx-vl');
+
+    // Repeated restoration reuses cached compiled rules and preserves `$&`/`$$` literally
+    const specialCtx = {
+      restoreEntries: [{ ph: '00000000-0000-4000-8000-000000000001', real: 'p$&$$w', type: 'secret' }],
+    };
+    assert.equal(restoreRedactedString('pw=00000000-0000-4000-8000-000000000001', specialCtx), 'pw=p$&$$w');
+    assert.equal(restoreRedactedString('pw=00000000-0000-4000-8000-000000000001', specialCtx), 'pw=p$&$$w');
+  });
+
+  it('hot-patches legacy Sing-Box JSON to 1.12+ format cleanly', () => {
+    const legacy = {
+      inbounds: [
+        {
+          type: 'tun',
+          tag: 'tun-in',
+          inet4_address: '172.19.0.1/30',
+          inet6_address: 'fdfe:dcba:9876::1/126',
+          inet4_route_address: ['0.0.0.0/1'],
+          inet6_route_address: ['::/1'],
+          inet4_route_exclude_address: ['10.0.0.0/8'],
+          sniff: true,
+          sniff_timeout: '300ms',
+          domain_strategy: 'prefer_ipv4',
+        },
+      ],
+      dns: {
+        fakeip: {
+          enabled: true,
+          inet4_range: '198.18.0.0/15',
+          inet6_range: 'fc00::/18',
+        },
+        independent_cache: true,
+        servers: [
+          {
+            tag: 'dns_proxy',
+            address: 'https://dns.google/dns-query',
+            address_resolver: 'dns_direct',
+            address_strategy: 'ipv4_only',
+            detour: 'DIRECT',
+          },
+          { tag: 'dns_direct', address: '223.5.5.5' },
+          { tag: 'dns_cf_v4', address: 'https://1.1.1.1/dns-query' },
+          { tag: 'dns_cf_bare', server: '1.0.0.1' },
+          { tag: 'dns_custom', address: 'https://dns.example.com:8443/custom' },
+          { tag: 'dns_local', address: 'local' },
+          { tag: 'dns_dhcp', address: 'dhcp://eth0' },
+          { tag: 'dns_block', address: 'rcode://refused' },
+        ],
+        rules: [
+          { outbound: 'any', server: 'dns_direct', strategy: 'ipv4_only' },
+          { geosite: ['category-ads-all'], server: 'dns_block', disable_cache: true },
+          { geosite: ['cn'], server: 'dns_direct' },
+          { query_type: ['A'], server: 'fakeip' },
+        ],
+      },
+      route: {
+        geoip: { download_detour: 'PROXY' },
+        geosite: { download_detour: 'PROXY' },
+        rules: [
+          { geoip: ['private', 'cn'], outbound: 'DIRECT' },
+          { source_geoip: ['us'], outbound: 'DIRECT' },
+          {
+            type: 'logical',
+            mode: 'and',
+            rules: [{ geosite: ['geolocation-!cn'] }],
+            outbound: 'PROXY',
+          },
+          { geosite: ['category-ads-all'], outbound: 'REJECT' },
+        ],
+      },
+      ntp: { enabled: true, server: 'time.apple.com', detour: 'DIRECT' },
+      outbounds: [
+        { type: 'vless', tag: 'node-1', uuid: 'keep-me', server: '1.1.1.1' },
+        { type: 'selector', tag: 'PROXY', outbounds: ['node-1'] },
+        { type: 'direct', tag: 'DIRECT' },
+      ],
+    };
+
+    const patched = JSON.parse(patchSingboxConfig(JSON.stringify(legacy)));
+
+    // TUN inbound migration
+    const tun = patched.inbounds[0];
+    assert.deepEqual(tun.address, ['172.19.0.1/30', 'fdfe:dcba:9876::1/126']);
+    assert.deepEqual(tun.route_address, ['0.0.0.0/1', '::/1']);
+    assert.deepEqual(tun.route_exclude_address, ['10.0.0.0/8']);
+    assert.equal(tun.inet4_address, undefined);
+    assert.equal(tun.sniff, undefined);
+    assert.equal(tun.domain_strategy, undefined);
+    assert.deepEqual(patched.route.rules[0], {
+      inbound: 'tun-in',
+      action: 'resolve',
+      strategy: 'prefer_ipv4',
+    });
+    assert.deepEqual(patched.route.rules[1], {
+      inbound: 'tun-in',
+      action: 'sniff',
+      timeout: '300ms',
+    });
+
+    // Legacy route.geoip / route.geosite migrated to remote .srs rule_set + cache_file
+    assert.equal(patched.route.geoip, undefined);
+    assert.equal(patched.route.geosite, undefined);
+    assert.equal(patched.experimental.cache_file.enabled, true);
+    const rsTags = patched.route.rule_set.map((r) => r.tag);
+    assert.ok(rsTags.includes('geoip-cn'));
+    assert.ok(rsTags.includes('geoip-us'));
+    assert.ok(rsTags.includes('geosite-cn'));
+    assert.ok(rsTags.includes('geosite-geolocation-!cn'));
+    assert.ok(rsTags.includes('geosite-category-ads-all'));
+    const cnRs = patched.route.rule_set.find((r) => r.tag === 'geoip-cn');
+    assert.equal(cnRs.download_detour, 'PROXY');
+    assert.equal(cnRs.format, 'binary');
+    assert.ok(cnRs.url.endsWith('/geoip-cn.srs'));
+
+    // Route rules patched
+    const privateCnRule = patched.route.rules[2];
+    assert.equal(privateCnRule.action, 'route');
+    assert.equal(privateCnRule.ip_is_private, true);
+    assert.deepEqual(privateCnRule.rule_set, ['geoip-cn']);
+    assert.equal(privateCnRule.geoip, undefined);
+
+    const srcGeoipRule = patched.route.rules[3];
+    assert.equal(srcGeoipRule.rule_set_ip_cidr_match_source, true);
+    assert.deepEqual(srcGeoipRule.rule_set, ['geoip-us']);
+
+    const logicalRule = patched.route.rules[4];
+    assert.equal(logicalRule.rules[0].geosite, undefined);
+    assert.deepEqual(logicalRule.rules[0].rule_set, ['geosite-geolocation-!cn']);
+
+    // DNS migration
+    assert.equal(patched.dns.fakeip, undefined);
+    assert.equal(patched.dns.independent_cache, undefined);
+    assert.deepEqual(patched.route.default_domain_resolver, {
+      server: 'dns_direct',
+      strategy: 'ipv4_only',
+    });
+    const proxyDns = patched.dns.servers.find((s) => s.tag === 'dns_proxy');
+    assert.equal(proxyDns.type, 'https');
+    assert.equal(proxyDns.server, 'dns.google');
+    assert.equal(proxyDns.domain_resolver, 'dns_direct');
+    assert.equal(proxyDns.domain_strategy, 'ipv4_only');
+    assert.equal(proxyDns.detour, undefined);
+    assert.equal(proxyDns.address, undefined);
+
+    const directDns = patched.dns.servers.find((s) => s.tag === 'dns_direct');
+    assert.equal(directDns.type, 'udp');
+    assert.equal(directDns.server, '223.5.5.5');
+
+    // Cloudflare DNS IPs replaced ONLY inside dns.servers (not in outbounds!)
+    const cfV4Dns = patched.dns.servers.find((s) => s.tag === 'dns_cf_v4');
+    assert.equal(cfV4Dns.type, 'https');
+    assert.equal(cfV4Dns.server, '8.8.8.8');
+    const cfBareDns = patched.dns.servers.find((s) => s.tag === 'dns_cf_bare');
+    assert.equal(cfBareDns.server, '8.8.4.4');
+    assert.equal(patched.outbounds[0].server, '1.1.1.1');
+
+    const customDns = patched.dns.servers.find((s) => s.tag === 'dns_custom');
+    assert.equal(customDns.server_port, 8443);
+    assert.equal(customDns.path, '/custom');
+
+    const dhcpDns = patched.dns.servers.find((s) => s.tag === 'dns_dhcp');
+    assert.equal(dhcpDns.type, 'dhcp');
+    assert.equal(dhcpDns.interface, 'eth0');
+
+    const fakeipDns = patched.dns.servers.find((s) => s.type === 'fakeip');
+    assert.ok(fakeipDns);
+    assert.equal(fakeipDns.inet4_range, '198.18.0.0/15');
+    assert.equal(fakeipDns.inet6_range, 'fc00::/18');
+
+    assert.equal(
+      patched.dns.servers.some((s) => s.tag === 'dns_block'),
+      false
+    );
+    assert.deepEqual(patched.dns.rules[0], {
+      rule_set: ['geosite-category-ads-all'],
+      action: 'predefined',
+      rcode: 'REFUSED',
+    });
+    assert.deepEqual(patched.dns.rules[1], {
+      rule_set: ['geosite-cn'],
+      server: 'dns_direct',
+      action: 'route',
+    });
+
+    // NTP detour DIRECT removed & REJECT block outbound appended
+    assert.equal(patched.ntp.detour, undefined);
+    assert.ok(patched.outbounds.some((o) => o.type === 'block' && o.tag === 'REJECT'));
+    // Original node untouched
+    assert.equal(patched.outbounds[0].uuid, 'keep-me');
+    assert.equal(patched.outbounds[0].tls, undefined);
+  });
+
+  it('generates valid QR matrix & SVG', () => {
+    const shortSvg = generateQRSvg('https://sub.example.com/tok/auto');
+    assert.ok(shortSvg.includes('<svg'));
+    const mat = generateQRMatrix('https://sub.example.com/tok/sing-box');
+    assert.ok(mat.length >= 21);
+    assert.equal(mat[0][0], 1);
+    assert.equal(mat[1][1], 0);
+    assert.equal(mat[3][3], 1);
+  });
+});
+
+describe('Worker integration tests (AGH / Argo-Hub)', () => {
+  const mockRaw = [
+    SAMPLE_VLESS_WS,
+    SAMPLE_VLESS_XHTTP,
+    SAMPLE_TROJAN_WS,
+    SAMPLE_VMESS_WS,
+    SAMPLE_SS_WS,
+  ].join('\n');
+
+  const mockIps = [
+    '# Preferred list',
+    '104.16.1.1:443#US',
+    '104.16.1.2:24433#HIGH-PORT',
+    '2606:4700::1#V6',
+    'cf1.example.com:2053#CF1',
+    'cf2.example.com:8443#CF2',
+    'cf3.example.com:8080#NON-CF-PORT',
+  ].join('\n');
+
+  const mockDomains = ['d1.example.org', 'd2.example.org'].join('\n');
+
+  let lastSubconverterRequest = '';
+  const mockFetch = async (input) => {
+    const urlStr = typeof input === 'string' ? input : input.url;
+    if (urlStr === 'https://origin.example.com/nodes-source') {
+      return new Response(mockRaw, { status: 200 });
+    }
+    if (urlStr === 'https://origin.example.com/bad-html') {
+      return new Response('<!doctype html><html><body>Not nodes</body></html>', { status: 200 });
+    }
+    if (urlStr === 'https://origin.example.com/bad-yaml') {
+      return new Response('proxies:\n  - name: demo\n', { status: 200 });
+    }
+    if (urlStr === 'https://origin.example.com/ips.txt') {
+      return new Response(mockIps, { status: 200 });
+    }
+    if (urlStr === 'https://origin.example.com/domains.txt') {
+      return new Response(mockDomains, { status: 200 });
+    }
+    if (urlStr === 'https://api.v1.mk/version') {
+      return new Response('down', { status: 503 });
+    }
+    if (urlStr === 'https://url.v1.mk/version') {
+      return new Response('subconverter v0.9.0 backend', { status: 200 });
+    }
+    if (urlStr.startsWith('https://url.v1.mk/sub?')) {
+      lastSubconverterRequest = urlStr;
+      const u = new URL(urlStr);
+      if (u.searchParams.get('target') === 'clash') {
+        return new Response('mode: Rule\nproxies:\n  - name: test\n', { status: 200 });
+      }
+      if (u.searchParams.get('target') === 'singbox') {
+        return new Response(JSON.stringify({ outbounds: [{ tag: 'test' }] }), { status: 200 });
+      }
+    }
+    return new Response('Not Found', { status: 404 });
+  };
+
+  const handle = createWorkerHandler({ fetchImpl: mockFetch });
+
+  it('shows locked Status HTML UI (Config & Subs disabled) when KEY and/or KV are missing', async () => {
+    // Missing both
+    const resBoth = await handle(new Request('https://worker.test/'), {});
+    assert.equal(resBoth.status, 503);
+    assert.ok((resBoth.headers.get('Content-Type') || '').includes('text/html'));
+    const htmlBoth = await resBoth.text();
+    assert.ok(htmlBoth.includes('AGH 订阅中心'));
+    assert.ok(htmlBoth.includes('"startupLocked":true'));
+    assert.ok(htmlBoth.includes('"missingKey":true'));
+    assert.ok(htmlBoth.includes('"missingKv":true'));
+    assert.ok(htmlBoth.includes('class="nav-item disabled" aria-disabled="true" tabindex="-1" data-view="config"'));
+    assert.ok(htmlBoth.includes('class="nav-item disabled" aria-disabled="true" tabindex="-1" data-view="subscriptions"'));
+    assert.ok(htmlBoth.includes('data:image/png;base64,'));
+
+    // Missing KEY only (KV bound)
+    const resNoKey = await handle(new Request('https://worker.test/'), { KV: createMockKV() });
+    assert.equal(resNoKey.status, 503);
+    const htmlNoKey = await resNoKey.text();
+    assert.ok(htmlNoKey.includes('"startupLocked":true'));
+    assert.ok(htmlNoKey.includes('"missingKey":true'));
+    assert.ok(htmlNoKey.includes('"missingKv":false'));
+
+    // Missing KV only (KEY set — must NOT leak KEY!)
+    const secret = 'super-secret-token-xyz';
+    const resNoKv = await handle(
+      new Request(`https://worker.test/${secret}/`),
+      { KEY: secret }
+    );
+    assert.equal(resNoKv.status, 503);
+    const htmlNoKv = await resNoKv.text();
+    assert.ok(htmlNoKv.includes('"startupLocked":true'));
+    assert.ok(htmlNoKv.includes('"missingKey":false'));
+    assert.ok(htmlNoKv.includes('"missingKv":true'));
+    assert.ok(!htmlNoKv.includes(secret));
+    assert.ok(htmlNoKv.includes('class="nav-item disabled" aria-disabled="true" tabindex="-1" data-view="config"'));
+    assert.ok(htmlNoKv.includes('class="nav-item disabled" aria-disabled="true" tabindex="-1" data-view="subscriptions"'));
+
+    // JSON clients get 503 JSON error
+    const jsonRes = await handle(
+      new Request('https://worker.test/api/meta', {
+        headers: { Accept: 'application/json' },
+      }),
+      { KEY: secret }
+    );
+    assert.equal(jsonRes.status, 503);
+    const jsonBody = await jsonRes.json();
+    assert.equal(jsonBody.ok, false);
+    assert.equal(jsonBody.startupLocked, true);
+    assert.equal(jsonBody.missingKv, true);
+  });
+
+  it('locks Subs and defaults to Status until RAW_NODE_URL and PREFERRED_IP_URL are configured', async () => {
+    const kv = createMockKV();
+    const env = { KEY: 's3cr3t-t0k3n', KV: kv };
+
+    // Panel HTML: Config enabled, Subs disabled/grayed out, default Status
+    const htmlRes = await handle(new Request('https://worker.test/s3cr3t-t0k3n/'), env);
+    assert.equal(htmlRes.status, 200);
+    const html = await htmlRes.text();
+    assert.ok(html.includes('"startupLocked":false'));
+    assert.ok(html.includes('"subsUnlocked":false'));
+    assert.ok(html.includes('"missingRawNodeUrl":true'));
+    assert.ok(html.includes('"missingPreferredIpUrl":true'));
+    assert.ok(html.includes('href="#config" data-view="config"'));
+    assert.ok(html.includes('class="nav-item disabled" aria-disabled="true" tabindex="-1" data-view="subscriptions"'));
+    // Must not eagerly request auto-qr.svg while locked
+    assert.ok(!html.includes('src="auto-qr.svg"'));
+
+    // Subscription routes & QR blocked until both required URLs are set
+    for (const p of ['raw', 'base64', 'clash', 'sing-box', 'auto', 'auto-qr.svg']) {
+      const subRes = await handle(new Request(`https://worker.test/s3cr3t-t0k3n/${p}`), env);
+      assert.equal(subRes.status, 400, `Expected 400 for locked /${p}`);
+    }
+
+    // Setting only RAW_NODE_URL still keeps Subs locked
+    await kv.put(
+      'config.json',
+      JSON.stringify({ rawNodeUrl: 'https://origin.example.com/nodes-source' })
+    );
+    const partialRes = await handle(new Request('https://worker.test/s3cr3t-t0k3n/api/config'), env);
+    const partialData = await partialRes.json();
+    assert.equal(partialData.missingRawNodeUrl, false);
+    assert.equal(partialData.missingPreferredIpUrl, true);
+    assert.equal(partialData.subsUnlocked, false);
+
+    // Setting both unlocks Subs
+    await kv.put(
+      'config.json',
+      JSON.stringify({
+        rawNodeUrl: 'https://origin.example.com/nodes-source',
+        preferredIpUrl: 'https://origin.example.com/ips.txt',
+      })
+    );
+    const unlockedHtml = await (
+      await handle(new Request('https://worker.test/s3cr3t-t0k3n/'), env)
+    ).text();
+    assert.ok(unlockedHtml.includes('"subsUnlocked":true'));
+    assert.ok(unlockedHtml.includes('href="#subscriptions" data-view="subscriptions"'));
+    // Hero QR thumbnail was removed; per-row QR buttons & /auto-qr.svg endpoint stay active
+    assert.ok(!unlockedHtml.includes('id="hero-qr-btn"'));
+    assert.ok(!unlockedHtml.includes('id="hero-qr-img"'));
+    const qrRes = await handle(new Request('https://worker.test/s3cr3t-t0k3n/auto-qr.svg'), env);
+    assert.equal(qrRes.status, 200);
+    assert.ok((await qrRes.text()).includes('<svg'));
+  });
+
+  it('serves EdgeTunnel Nginx disguise for root, /favicon.ico, and wrong key when KEY and KV are set', async () => {
+    const env = { KEY: 's3cr3t-t0k3n', KV: createMockKV() };
+    for (const p of ['/', '/favicon.ico', '/wrong/raw']) {
+      const res = await handle(new Request(`https://worker.test${p}`), env);
+      assert.equal(res.status, 404);
+      const text = await res.text();
+      assert.ok(text.includes('Welcome to nginx!'));
+      assert.ok(!text.includes('Argo-Hub'));
+    }
+  });
+
+  it('saves, reads, and resets config in KV and rejects saving without KV binding', async () => {
+    const noKvEnv = { KEY: 'tok' };
+    const noKvRes = await handle(
+      new Request('https://worker.test/tok/api/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ subName: 'Test' }),
+      }),
+      noKvEnv
+    );
+    assert.equal(noKvRes.status, 503);
+
+    const kv = createMockKV();
+    const env = { KEY: 'tok', KV: kv };
+
+    // Save config (no /raw suffix required!)
+    const saveRes = await handle(
+      new Request('https://worker.test/tok/api/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          rawNodeUrl: 'https://origin.example.com/nodes-source',
+          preferredIpUrl: 'https://origin.example.com/ips.txt',
+          customHostSniUrl: 'https://origin.example.com/domains.txt',
+          subConverterBackend: 'https://api.v1.mk',
+          subName: 'AGH-KV-Sub',
+        }),
+      }),
+      env
+    );
+    assert.equal(saveRes.status, 200);
+    const saved = await saveRes.json();
+    assert.equal(saved.ok, true);
+    assert.equal(saved.saved, true);
+    assert.equal(saved.kvBound, true);
+    assert.equal(saved.subsUnlocked, true);
+    assert.equal(saved.config.subName, 'AGH-KV-Sub');
+    // Saving to KV must NOT trigger subconverter backend probing
+    assert.equal(saved.backendCheck, undefined);
+
+    // Saving with empty subConverterBackend persists empty string for auto-fastest selection
+    const saveAutoRes = await handle(
+      new Request('https://worker.test/tok/api/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          rawNodeUrl: 'https://origin.example.com/nodes-source',
+          preferredIpUrl: 'https://origin.example.com/ips.txt',
+          subConverterBackend: '',
+          subName: 'AGH-Auto-Sub',
+        }),
+      }),
+      env
+    );
+    assert.equal(saveAutoRes.status, 200);
+    const savedAuto = await saveAutoRes.json();
+    assert.equal(savedAuto.config.subConverterBackend, '');
+    assert.equal(savedAuto.backendCheck, undefined);
+
+    // Read back from KV
+    const getRes = await handle(new Request('https://worker.test/tok/api/config'), env);
+    assert.equal(getRes.status, 200);
+    const got = await getRes.json();
+    assert.equal(got.config.rawNodeUrl, 'https://origin.example.com/nodes-source');
+    assert.equal(got.subsUnlocked, true);
+
+    // Reset KV
+    const resetRes = await handle(
+      new Request('https://worker.test/tok/api/config/reset', { method: 'POST' }),
+      env
+    );
+    assert.equal(resetRes.status, 200);
+    const resetData = await resetRes.json();
+    assert.equal(resetData.kvHasConfig, false);
+    assert.equal(resetData.subsUnlocked, false);
+    assert.equal(resetData.config.subName, 'Argo-Hub');
+  });
+
+  it('serves inline responses by default and attachment on ?download=1, ignoring query overrides', async () => {
+    const kv = createMockKV({
+      'config.json': JSON.stringify({
+        rawNodeUrl: 'https://origin.example.com/nodes-source',
+        preferredIpUrl: 'https://origin.example.com/ips.txt',
+        customHostSniUrl: 'https://origin.example.com/domains.txt',
+        subConverterBackend: 'https://api.v1.mk',
+        subName: 'AGH-Test',
+      }),
+    });
+    const env = { KEY: 's3cr3t-t0k3n', KV: kv };
+
+    // Default /raw open -> inline (no attachment download!)
+    const rawInline = await handle(
+      new Request('https://worker.test/s3cr3t-t0k3n/raw?sub_name=ShouldIgnore'),
+      env
+    );
+    assert.equal(rawInline.status, 200);
+    assert.ok(rawInline.headers.get('Content-Disposition').startsWith('inline;'));
+    assert.equal(
+      base64DecodeUtf8(rawInline.headers.get('profile-title').replace(/^base64:/, '')),
+      'AGH-Test'
+    );
+    const lines = (await rawInline.text()).trim().split('\n');
+    // All 6 IPs kept including 24433 and 8080!
+    assert.equal(lines.length, 6);
+    assert.ok(lines.some((l) => l.includes(':24433')));
+    assert.ok(lines.some((l) => l.includes(':8080')));
+
+    // Explicit ?download=1 -> attachment
+    const rawDl = await handle(new Request('https://worker.test/s3cr3t-t0k3n/raw?download=1'), env);
+    assert.equal(rawDl.status, 200);
+    assert.ok(rawDl.headers.get('Content-Disposition').startsWith('attachment;'));
+
+    // Browser navigation to /clash -> text/plain inline (prevents browser auto-download)
+    const clashBrowser = await handle(
+      new Request('https://worker.test/s3cr3t-t0k3n/clash', {
+        headers: { Accept: 'text/html,application/xhtml+xml' },
+      }),
+      env
+    );
+    assert.equal(clashBrowser.status, 200);
+    assert.ok(clashBrowser.headers.get('Content-Type').includes('text/plain'));
+    assert.ok(clashBrowser.headers.get('Content-Disposition').startsWith('inline;'));
+    assert.equal(clashBrowser.headers.get('X-Subconverter-Backend'), 'https://url.v1.mk');
+    assert.equal(clashBrowser.headers.get('X-Subconverter-Fallback'), '1');
+    assert.equal(new URL(lastSubconverterRequest).searchParams.get('udp'), 'true');
+    assert.equal(new URL(lastSubconverterRequest).searchParams.get('expand'), 'true');
+    assert.ok(!lastSubconverterRequest.includes(env.KEY));
+
+    const clashBrowserText = await clashBrowser.text();
+    assert.ok(clashBrowserText.includes('mode: rule'));
+    assert.ok(/^dns:\n\s+enable: true/m.test(clashBrowserText));
+
+    // Callback URL returns redacted nodes (no real UUID / domain / path leaked!)
+    const cbUrl = new URL(lastSubconverterRequest).searchParams.get('url');
+    assert.ok(cbUrl.includes('redact=1'));
+    const cbRes = await handle(new Request(cbUrl), env);
+    assert.equal(cbRes.status, 200);
+    const cbText = await cbRes.text();
+    assert.equal(cbText.trim().split('\n').length, 6);
+    assert.ok(!cbText.includes('11111111-2222-4333-8444-555555555555'));
+    assert.ok(!cbText.includes('agx-test.example.org'));
+    assert.ok(!cbText.includes('d1.example.org'));
+
+    // Non-browser client request to /clash -> text/yaml
+    const clashClient = await handle(
+      new Request('https://worker.test/s3cr3t-t0k3n/clash', {
+        headers: { Accept: '*/*' },
+      }),
+      env
+    );
+    assert.ok(clashClient.headers.get('Content-Type').includes('text/yaml'));
+
+    // Explicit download for /sing-box -> attachment application/json
+    const sbDl = await handle(
+      new Request('https://worker.test/s3cr3t-t0k3n/sing-box?download=1'),
+      env
+    );
+    assert.equal(sbDl.status, 200);
+    assert.ok(sbDl.headers.get('Content-Type').includes('application/json'));
+    assert.ok(sbDl.headers.get('Content-Disposition').startsWith('attachment;'));
+  });
+
+  it('reports clear errors in /api/meta when RAW_NODE_URL content is not raw node URIs', async () => {
+    const kv = createMockKV({
+      'config.json': JSON.stringify({
+        rawNodeUrl: 'https://origin.example.com/bad-html',
+        preferredIpUrl: 'https://origin.example.com/ips.txt',
+      }),
+    });
+    const env = { KEY: 's3cr3t-t0k3n', KV: kv };
+
+    const metaRes = await handle(new Request('https://worker.test/s3cr3t-t0k3n/api/meta'), env);
+    assert.equal(metaRes.status, 400);
+    const meta = await metaRes.json();
+    assert.equal(meta.ok, false);
+    assert.ok(meta.error.includes('HTML'));
+    assert.equal(meta.backendCheck.backend, 'https://url.v1.mk');
+
+    await kv.put(
+      'config.json',
+      JSON.stringify({
+        rawNodeUrl: 'https://origin.example.com/bad-yaml',
+        preferredIpUrl: 'https://origin.example.com/ips.txt',
+      })
+    );
+    const yamlRes = await handle(new Request('https://worker.test/s3cr3t-t0k3n/api/meta'), env);
+    assert.equal(yamlRes.status, 400);
+    assert.ok((await yamlRes.json()).error.includes('Clash YAML'));
+  });
+
+  it('filters vless+xhttp and falls back from MultiMode.ini when generating sing-box subscription', async () => {
+    const kv = createMockKV({
+      'config.json': JSON.stringify({
+        rawNodeUrl: 'https://origin.example.com/nodes-source',
+        preferredIpUrl: 'https://origin.example.com/ips.txt',
+        customHostSniUrl: 'https://origin.example.com/domains.txt',
+        subConverterBackend: 'https://api.v1.mk',
+        subConverterConfig:
+          'https://raw.githubusercontent.com/ACL4SSR/ACL4SSR/refs/heads/master/Clash/config/ACL4SSR_Online_Mini_MultiMode.ini',
+        subName: 'AGH-SB',
+      }),
+    });
+    const env = { KEY: 'sb-tok', KV: kv };
+    const seenUrls = [];
+    const sbHandle = createWorkerHandler({
+      fetchImpl: async (input) => {
+        const urlStr = typeof input === 'string' ? input : input.url;
+        if (urlStr === 'https://origin.example.com/nodes-source') {
+          return new Response(mockRaw, { status: 200 });
+        }
+        if (urlStr === 'https://origin.example.com/ips.txt') {
+          return new Response(mockIps, { status: 200 });
+        }
+        if (urlStr === 'https://origin.example.com/domains.txt') {
+          return new Response(mockDomains, { status: 200 });
+        }
+        if (urlStr === 'https://api.v1.mk/version') {
+          return new Response('subconverter v0.9.0', { status: 200 });
+        }
+        if (urlStr.startsWith('https://api.v1.mk/sub?')) {
+          seenUrls.push(urlStr);
+          const u = new URL(urlStr);
+          const cfg = u.searchParams.get('config') || '';
+          if (cfg.includes('ACL4SSR_Online_Mini_MultiMode.ini')) {
+            return new Response(
+              'target=singbox: proxy-group type has no equivalent selector or URLTest behavior.',
+              { status: 400 }
+            );
+          }
+          if (cfg.includes('ACL4SSR_Online_Mini.ini')) {
+            return new Response(
+              JSON.stringify({
+                outbounds: [{ type: 'vless', tag: 'test-vl' }],
+                route: { rules: [{ geoip: ['cn'], outbound: 'DIRECT' }] },
+              }),
+              { status: 200 }
+            );
+          }
+        }
+        return new Response('Not Found', { status: 404 });
+      },
+    });
+
+    const res = await sbHandle(new Request('https://worker.test/sb-tok/sing-box'), env);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('X-Subconverter-Backend'), 'https://api.v1.mk');
+    assert.equal(res.headers.get('X-Subconverter-Config-Fallback'), '1');
+    assert.equal(seenUrls.length, 2);
+
+    const sbJson = await res.json();
+    assert.equal(sbJson.route.rules[0].geoip, undefined);
+    assert.deepEqual(sbJson.route.rules[0].rule_set, ['geoip-cn']);
+    assert.equal(sbJson.route.rules[0].action, 'route');
+    assert.equal(sbJson.experimental.cache_file.enabled, true);
+
+    // Callback URL must include target=singbox and exclude vless+xhttp nodes!
+    const cbUrl = new URL(seenUrls[0]).searchParams.get('url');
+    assert.ok(cbUrl.includes('target=singbox'));
+    const cbRes = await sbHandle(new Request(cbUrl), env);
+    assert.equal(cbRes.status, 200);
+    const cbText = await cbRes.text();
+    assert.ok(!cbText.includes('type=xhttp'));
+    assert.equal(cbText.trim().split('\n').length, 6);
+    assert.ok(cbText.includes('type=ws'));
+    assert.ok(!cbText.includes('11111111-2222-4333-8444-555555555555'));
+
+    // xhttp-only source must return HTTP 400 (not 502) on /sing-box
+    const xhttpOnlyHandle = createWorkerHandler({
+      fetchImpl: async (input) => {
+        const urlStr = typeof input === 'string' ? input : input.url;
+        if (urlStr === 'https://origin.example.com/nodes-source') {
+          return new Response(SAMPLE_VLESS_XHTTP, { status: 200 });
+        }
+        if (urlStr === 'https://origin.example.com/ips.txt') {
+          return new Response(mockIps, { status: 200 });
+        }
+        if (urlStr === 'https://origin.example.com/domains.txt') {
+          return new Response(mockDomains, { status: 200 });
+        }
+        return new Response('Not Found', { status: 404 });
+      },
+    });
+    const xhttpOnlyRes = await xhttpOnlyHandle(new Request('https://worker.test/sb-tok/sing-box'), env);
+    assert.equal(xhttpOnlyRes.status, 400);
+    assert.ok((await xhttpOnlyRes.text()).includes('不包含目标格式支持的节点'));
+  });
+
+  it('rejects HTTP 200 HTML Clash response and falls back to healthy backend', async () => {
+    const kv = createMockKV({
+      'config.json': JSON.stringify({
+        rawNodeUrl: 'https://origin.example.com/nodes-source',
+        preferredIpUrl: 'https://origin.example.com/ips.txt',
+        subConverterBackend: 'https://api.v1.mk',
+      }),
+    });
+    const env = { KEY: 'cl-tok', KV: kv };
+    const clashHandle = createWorkerHandler({
+      fetchImpl: async (input) => {
+        const urlStr = typeof input === 'string' ? input : input.url;
+        if (urlStr === 'https://origin.example.com/nodes-source') {
+          return new Response(mockRaw, { status: 200 });
+        }
+        if (urlStr === 'https://origin.example.com/ips.txt') {
+          return new Response(mockIps, { status: 200 });
+        }
+        if (urlStr === 'https://origin.example.com/domains.txt') {
+          return new Response(mockDomains, { status: 200 });
+        }
+        if (urlStr.endsWith('/version')) {
+          return new Response('subconverter v0.9.0', { status: 200 });
+        }
+        if (urlStr.startsWith('https://api.v1.mk/sub?')) {
+          return new Response('<html><body>Bad Gateway</body></html>', { status: 200 });
+        }
+        if (urlStr.startsWith('https://url.v1.mk/sub?')) {
+          return new Response('mode: Rule\nproxies:\n  - name: ok\n', { status: 200 });
+        }
+        return new Response('Not Found', { status: 404 });
+      },
+    });
+    const res = await clashHandle(new Request('https://worker.test/cl-tok/clash'), env);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('X-Subconverter-Backend'), 'https://url.v1.mk');
+    assert.equal(res.headers.get('X-Subconverter-Fallback'), '1');
+    const body = await res.text();
+    assert.ok(body.includes('mode: rule'));
+    assert.ok(/^dns:\n\s+enable: true/m.test(body));
+  });
+
+  it('prevents subconverter recursion on /auto route', async () => {
+    const kv = createMockKV({
+      'config.json': JSON.stringify({
+        rawNodeUrl: 'https://origin.example.com/nodes-source',
+        preferredIpUrl: 'https://origin.example.com/ips.txt',
+      }),
+    });
+    const env = { KEY: 'auto-tok', KV: kv };
+    const res = await handle(
+      new Request('https://worker.test/auto-tok/auto', {
+        headers: {
+          'User-Agent': 'Subconverter for clash v0.9.0',
+          'subconverter-request': '1',
+        },
+      }),
+      env
+    );
+    assert.equal(res.status, 200);
+    const decoded = base64DecodeUtf8((await res.text()).trim());
+    assert.ok(/^(vless|vmess|trojan|ss):\/\//m.test(decoded));
+  });
+
+  it('serves light/dark cube PNG icons, browser-scheme favicon, AGS/AGX layout, nav order (Status/Config/Subs), and removes redundant badges', async () => {
+    const env = { KEY: 's3cr3t-t0k3n', KV: createMockKV() };
+    const htmlRes = await handle(new Request('https://worker.test/s3cr3t-t0k3n/'), env);
+    assert.equal(htmlRes.status, 200);
+    const html = await htmlRes.text();
+    assert.ok(html.includes('<base href="/s3cr3t-t0k3n/">'));
+    assert.ok(html.includes('AGH 订阅中心'));
+    assert.ok(html.includes('id="config-form"'));
+    assert.ok(html.includes('href="logo-light.png"'));
+    assert.ok(html.includes('href="logo-dark.png"'));
+    assert.ok(html.includes('prefers-color-scheme: dark'));
+    assert.ok(html.includes('class="logo-light"'));
+    assert.ok(html.includes('class="logo-dark"'));
+    assert.ok(html.includes('href="raw?download=1"'));
+
+    // Verify nav order: Status (1st) -> Config (2nd) -> Subs (3rd)
+    const idxStatus = html.indexOf('data-view="status"');
+    const idxConfig = html.indexOf('data-view="config"');
+    const idxSubs = html.indexOf('data-view="subscriptions"');
+    assert.ok(idxStatus > 0 && idxConfig > idxStatus && idxSubs > idxConfig);
+
+    // Verify redundant badges/captions from screenshot 3 are removed
+    assert.ok(!html.includes('class="brand-sub"'));
+    assert.ok(!html.includes('id="subname-chip"'));
+    assert.ok(!html.includes('id="kv-badge-subs"'));
+    assert.ok(!html.includes('class="qr-caption"'));
+    assert.ok(!html.includes('点击放大扫码'));
+
+    // Verify new <...> Config icon is present
+    assert.ok(html.includes('M7.5 6.5 2 12l5.5 5.5M16.5 6.5 22 12l-5.5 5.5'));
+
+    // Verify user-friendly UI, English buttons/headers, no dev jargon, Size column, icon-only QR modal
+    assert.ok(html.includes('href="https://dash.cloudflare.com/"'));
+    assert.ok(html.includes('>Open Cloudflare ↗</a>'));
+    assert.ok(html.includes('>Go to Config</button>'));
+    assert.ok(html.includes('>Check again</button>'));
+    assert.ok(html.includes('>Save</button>'));
+    assert.ok(html.includes('>Reset</button>'));
+    assert.ok(!html.includes('check-backend-btn'));
+    assert.ok(!html.includes('config.json'));
+    assert.ok(!html.includes('不再支持 URL 临时参数覆写'));
+    assert.ok(html.includes('placeholder="https://api.v1.mk or https://url.v1.mk"'));
+    assert.ok(html.includes('<span>Size</span>'));
+    assert.ok(!html.includes('<span>Description</span>'));
+    assert.ok(html.includes('data-size-for="auto">By client</span>'));
+    assert.ok(html.includes("lockedLabel: '锁定'"));
+    assert.ok(html.includes("lockedLabel: 'Locked'"));
+    assert.ok(html.includes("tileTokenKv: 'KEY · KV'"));
+    assert.ok(!html.includes('ACCESS_TOKEN'));
+    assert.ok(html.includes('id="qr-modal-copy" title="Copy" aria-label="Copy"'));
+    assert.ok(html.includes('id="qr-modal-close" title="Close" aria-label="Close"'));
+    // Hero banner & Config helper hints removed; optional badges, healthy chip, AGX/AGS protocol format & button size added
+    assert.ok(!html.includes('class="hero"'));
+    assert.ok(!html.includes('data-i18n="configIntro"'));
+    assert.ok(!html.includes('data-i18n="rawHint"'));
+    assert.ok(html.includes('data-i18n="optionalTag"'));
+    assert.ok(html.includes("readyChip: '运行正常'"));
+    assert.ok(html.includes("label: 'Converter'"));
+    assert.ok(html.includes("['vless+xhttp', 'XHTTP']"));
+    assert.ok(!html.includes('id="save-state"'));
+    assert.ok(html.includes("['Config', 'api/config']"));
+    assert.ok(!html.includes("['Icon', 'favicon.png']"));
+    assert.ok(html.includes('outputProtocolCounts'));
+    assert.ok(html.includes("totalLabel: '∑ {n}'"));
+    assert.ok(html.includes('.meta-tile .meta-sum'));
+    assert.ok(html.includes('repeat(4,112px)'));
+    assert.ok(html.includes('VLESS · VMess · Trojan · XHTTP · SS'));
+    assert.ok(html.includes("type === 'reload'"));
+    assert.ok(html.includes('fetchWithTimeout'));
+    assert.ok(html.includes('lastStatusSnapshot'));
+    assert.ok(html.includes("e.key === 'Escape'"));
+    assert.ok(!html.includes('sizeCache'));
+
+    for (const iconPath of ['favicon.png', 'favicon.ico', 'logo.png', 'logo-light.png']) {
+      const iconRes = await handle(
+        new Request(`https://worker.test/s3cr3t-t0k3n/${iconPath}`),
+        env
+      );
+      assert.equal(iconRes.status, 200);
+      assert.equal(iconRes.headers.get('Content-Type'), 'image/png');
+      const buf = new Uint8Array(await iconRes.arrayBuffer());
+      // PNG magic bytes: 0x89 0x50 0x4E 0x47
+      assert.equal(buf[0], 0x89);
+      assert.equal(buf[1], 0x50);
+      assert.equal(buf[2], 0x4e);
+      assert.equal(buf[3], 0x47);
+      // Matches the uploaded light 160x160 cube PNG (5530 bytes)
+      assert.equal(buf.length, 5530);
+    }
+
+    for (const darkPath of ['favicon-dark.png', 'logo-dark.png']) {
+      const iconRes = await handle(
+        new Request(`https://worker.test/s3cr3t-t0k3n/${darkPath}`),
+        env
+      );
+      assert.equal(iconRes.status, 200);
+      assert.equal(iconRes.headers.get('Content-Type'), 'image/png');
+      const buf = new Uint8Array(await iconRes.arrayBuffer());
+      assert.equal(buf[0], 0x89);
+      assert.equal(buf[1], 0x50);
+      assert.equal(buf[2], 0x4e);
+      assert.equal(buf[3], 0x47);
+      // Matches the uploaded dark 160x160 cube PNG (5415 bytes)
+      assert.equal(buf.length, 5415);
+    }
+  });
+
+  it('exposes unified defaults for AGH / Argo-Hub and fallback backends', () => {
+    const cfg = resolveConfig({ KEY: 'x' });
+    assert.equal(cfg.subName, 'Argo-Hub');
+    assert.equal(DEFAULTS.SUB_NAME, 'Argo-Hub');
+    assert.deepEqual(DEFAULT_SUB_CONVERTER_BACKENDS, [
+      'https://api.v1.mk',
+      'https://url.v1.mk',
+    ]);
+  });
+});
