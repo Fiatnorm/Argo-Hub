@@ -1407,8 +1407,8 @@ describe('Worker integration tests (AGH / Argo-Hub)', () => {
     assert.ok(!html.includes("['Icon', 'favicon.png']"));
     assert.ok(html.includes('outputProtocolCounts'));
     assert.ok(html.includes("totalLabel: '∑ {n}'"));
-    assert.ok(html.includes('.meta-tile .meta-sum{float:right;'));
-    assert.ok(html.includes('background:none;border-radius:0;color:inherit;font-size:inherit;font-weight:inherit;'));
+    assert.ok(html.includes("outProtoStr + ' · ' + tr('totalLabel').replace('{n}', String(meta.outputNodeCount))"));
+    assert.ok(!html.includes('.meta-tile .meta-sum'));
     assert.ok(html.includes('repeat(4,112px)'));
     assert.ok(html.includes('VLESS · VMess · Trojan · XHTTP · SS'));
     assert.ok(html.includes("type === 'reload'"));
