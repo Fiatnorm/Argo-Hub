@@ -51,7 +51,7 @@
 | --- | --- | --- | --- | --- |
 | 启动锁定（缺 `KEY` 或 `KV`） | `未启动` / `Locked`（红） | 红色状态卡 + 3 步快速启动引导 | **1 行 4 项**：`KEY`（绿/红）、`KV`（绿/红）、`Config`（黄·锁定）、`Subs`（黄·锁定） | `Open Cloudflare ↗`、`Check again` |
 | 待配置（缺节点源或优选地址） | `待配置` / `Setup required`（黄） | 黄色状态卡 + 3 步配置引导 | **1 行 4 项**：`KEY · KV`（绿·已就绪）、`原始节点`（绿/红）、`优选地址`（绿/红）、`Subs`（黄·锁定） | `Go to Config`、`Check again` |
-| 运行正常（已解锁） | `运行正常` / `Healthy`（绿）/ `检查中`（蓝）/ `检查异常`（红） | 绿/红状态卡 + **6 项概览（2×3）**：原始节点（含跳过无效条数）、协议分布（`VLESS 1 · VMess 1 · Trojan 1 · XHTTP 1 · SS 1`）、自定义 Host、优选地址、生成节点（各协议数量 + `∑ {n}` 角标）、转换后端（含延迟与兜底标识，如 `api.v1.mk · 183ms`） | **2 行 8 项**：`raw`、`base64`、`clash`、`sing-box` / `auto`、`Converter`（仅显示状态/兜底，不重复域名与延迟）、`Config`、`QR` | `Check again` |
+| 运行正常（已解锁） | `运行正常` / `Healthy`（绿）/ `检查中`（蓝）/ `检查异常`（红） | 绿/红状态卡 + **6 项概览（2×3）**：原始节点（含跳过无效条数）、协议分布（`VLESS 1 · VMess 1 · Trojan 1 · XHTTP 1 · SS 1`）、自定义 Host、优选地址、生成节点（各协议数量 + 右侧对齐纯文本 `∑ {n}`，与正文同字号同色、无底色胶囊）、转换后端（含延迟与兜底标识，如 `api.v1.mk · 183ms`） | **2 行 8 项**：`raw`、`base64`、`clash`、`sing-box` / `auto`、`Converter`（仅显示状态/兜底，不重复域名与延迟）、`Config`、`QR` | `Check again` |
 
 - `Open Cloudflare ↗` 在新标签页打开 `https://dash.cloudflare.com/`。
 - 检查时间位于操作按钮右侧（`检查时间 · HH:MM:SS` / `Checked at · HH:MM:SS`）。

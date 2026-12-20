@@ -3797,9 +3797,9 @@ p{margin:0}
 .meta-tile{padding:14px 18px;border-radius:16px;background:var(--low);border:1px solid var(--outline)}
 .meta-tile span{display:block;font-size:13px;color:var(--muted)}
 .meta-tile strong{display:block;font-size:20px;margin-top:4px;overflow-wrap:anywhere;line-height:1.35}
-.meta-tile strong.compact{font-size:13.5px;font-weight:700;letter-spacing:-.01em}
+.meta-tile strong.compact{display:flow-root;font-size:13.5px;font-weight:700;letter-spacing:-.01em}
 .meta-tile small{display:block;font-size:12.5px;color:var(--muted);margin-top:4px;font-weight:600}
-.meta-tile .meta-sum{display:inline-block;margin:0 0 0 8px;padding:1px 8px;border-radius:999px;background:var(--container);color:var(--on-container);font-size:12px;font-weight:750;line-height:1.45;white-space:nowrap;vertical-align:1px}
+.meta-tile .meta-sum{float:right;margin:0 0 0 12px;padding:0;background:none;border-radius:0;color:inherit;font-size:inherit;font-weight:inherit;line-height:inherit;white-space:nowrap}
 .status-actions{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
 #recheck{font-size:14px}
 .guide-card{border:1px solid var(--outline);background:var(--low);padding:18px 22px;border-radius:20px;display:flex;flex-direction:column;gap:8px;font-size:14.5px;color:var(--muted);margin-bottom:16px}
