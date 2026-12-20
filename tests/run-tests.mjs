@@ -1358,11 +1358,15 @@ describe('Worker integration tests (AGH / Argo-Hub)', () => {
     assert.ok(html.includes('class="logo-dark"'));
     assert.ok(html.includes('href="raw?download=1"'));
 
-    // Verify nav order: Status (1st) -> Config (2nd) -> Subs (3rd)
+    // Verify nav order: Status (1st) -> Config (2nd) -> Subs (3rd), plus repo & license links
     const idxStatus = html.indexOf('data-view="status"');
     const idxConfig = html.indexOf('data-view="config"');
     const idxSubs = html.indexOf('data-view="subscriptions"');
     assert.ok(idxStatus > 0 && idxConfig > idxStatus && idxSubs > idxConfig);
+    assert.ok(html.includes('href="https://github.com/Fiatnorm/Argo-Hub"'));
+    assert.ok(html.includes('>GitHub</span>'));
+    assert.ok(html.includes('href="https://github.com/Fiatnorm/Argo-Hub/blob/main/LICENSE"'));
+    assert.ok(html.includes('>License</span>'));
 
     // Verify redundant badges/captions from screenshot 3 are removed
     assert.ok(!html.includes('class="brand-sub"'));

@@ -82,10 +82,15 @@ Argo-Hub（简称 **AGH**）是运行在 Cloudflare Workers 或 Cloudflare Pages
 | [tests/run-tests.mjs](tests/run-tests.mjs) | 本地单元与集成测试（`npm test`） |
 | [WEB_UI_DESIGN.md](WEB_UI_DESIGN.md) | 网页端视觉与交互设计规范 |
 | [AGENTS.md](AGENTS.md) | 开发与维护约定 |
+| [LICENSE](LICENSE) | GNU General Public License v3.0 开源协议 |
 
 ## 问题反馈
 
 遇到配置或订阅问题时，请先在面板 **Status** 页点击 `Check again` 查看具体提示。提交反馈时请附上部署方式（Workers / Pages）、问题表现与复现步骤，**提交前务必移除 `KEY`、真实节点链接和订阅地址**：[GitHub Issues](https://github.com/Fiatnorm/Argo-Hub/issues)
+
+## 许可证
+
+项目以 [GNU General Public License v3.0](LICENSE) 发布。
 
 ## 致谢
 

@@ -14,7 +14,7 @@
 
 | 区域 | 中文模式 (`zh`) | 英文模式 (`en`) |
 | --- | --- | --- |
-| 导航栏 (`Status` / `Config` / `Subs` / `AGX` / `AGS`) | 英文 | 英文 |
+| 导航栏 (`Status` / `Config` / `Subs` / `AGX` / `AGS` / `GitHub` / `License`) | 英文 | 英文 |
 | 页面大标题 (`Status` / `Config`) 与弹窗标题 (`QR`) | 英文 | 英文 |
 | 订阅表头 (`File` / `Format` / `Size` / `QR` / `Copy` / `Open` / `Download`) | 英文 | 英文 |
 | **全局所有按钮**（`Open Cloudflare ↗`、`Go to Config`、`Check again`、`Save`、`Reset`、`QR`、`Copy`、`Open`、`Download`） | **英文** | **英文** |
@@ -37,7 +37,7 @@
 ## 总体布局与导航
 
 - **顶栏（`64px`）**：左侧为 AGH 图标与品牌名（随主题切换浅/深 PNG 图标，标签页 favicon 跟随浏览器 `prefers-color-scheme`）；右侧为语言切换与主题切换两个 `44×44` 圆形按钮。
-- **侧栏（`88px`）**：依次为 `Status`、`Config`、`Subs`，底部外链 `AGX`、`AGS`。缺少 `KEY` 或 `KV` 时 `Config` 与 `Subs` 灰显禁用；缺少必填源时 `Subs` 灰显禁用。
+- **侧栏（`88px`）**：依次为 `Status`、`Config`、`Subs`，底部外链 `AGX`、`AGS`、`GitHub`（项目仓库）、`License`（GPLv3 开源协议）。缺少 `KEY` 或 `KV` 时 `Config` 与 `Subs` 灰显禁用；缺少必填源时 `Subs` 灰显禁用。
 - **主区域**：居中显示，最大宽度 `1120px`。完整刷新页面时自动清理 hash 并回归默认页（未解锁回归 `Status`，解锁后回归 `Subs`）。
 - **字号基准**：正文 `15px`、表格表头 `15px`、文件名 `17px`、操作按钮 `14px`、表单标签/输入框 `14.5px`、角标 `12px`、检查卡 `15.5px`、概览数字 `20px`（紧凑文本 `.compact` 为 `13.5px`）、Toast `15px`。
 
