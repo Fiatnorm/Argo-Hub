@@ -320,10 +320,7 @@ export function validateConfigPayload(payload) {
       'SUB_CONVERTER_CONFIG'
     ).toString();
   } else {
-    sanitized.subConverterConfig = DEFAULTS.SUB_CONVERTER_CONFIG;
-  }
-  if (!sanitized.subName) {
-    sanitized.subName = DEFAULTS.SUB_NAME;
+    sanitized.subConverterConfig = '';
   }
 
   return sanitized;

@@ -11,11 +11,14 @@
 
 import { isBareIPv6 } from './ip-parser.js';
 
+const PROTOCOLS_TEXT_ENCODER = new TextEncoder();
+const PROTOCOLS_TEXT_DECODER = new TextDecoder('utf-8');
+
 /**
- * UTF-8 safe Base64 decode (handles standard, URL-safe `-`/`_`, and missing `=`).
+ * UTF-8 safe Base64 decode (handles standard, URL-safe `-`/`_`, whitespace, and missing `=`).
  */
 export function base64DecodeUtf8(input) {
-  let clean = String(input || '').trim().replace(/-/g, '+').replace(/_/g, '/');
+  let clean = String(input || '').replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
   const padLen = clean.length % 4;
   if (padLen === 2) clean += '==';
   else if (padLen === 3) clean += '=';
@@ -27,14 +30,14 @@ export function base64DecodeUtf8(input) {
   for (let i = 0; i < binary.length; i++) {
     bytes[i] = binary.charCodeAt(i);
   }
-  return new TextDecoder('utf-8').decode(bytes);
+  return PROTOCOLS_TEXT_DECODER.decode(bytes);
 }
 
 /**
  * UTF-8 safe Base64 encode (standard Base64 with `=` padding).
  */
 export function base64EncodeUtf8(input) {
-  const bytes = new TextEncoder().encode(String(input ?? ''));
+  const bytes = PROTOCOLS_TEXT_ENCODER.encode(String(input ?? ''));
   let binary = '';
   const chunkSize = 0x8000;
   for (let i = 0; i < bytes.length; i += chunkSize) {
@@ -191,7 +194,7 @@ function parseVmessUri(uri) {
   const jsonText = base64DecodeUtf8(b64Part);
   const obj = JSON.parse(jsonText);
 
-  if (!obj || typeof obj !== 'object') {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
     throw new Error('vmess 节点解码后不是有效 JSON 对象');
   }
 

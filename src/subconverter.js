@@ -18,19 +18,20 @@ import {
   restoreRedactedString,
 } from './protocols.js';
 
+const SUBCONVERTER_TEXT_ENCODER = new TextEncoder();
+
 /**
  * Compute HMAC-SHA256 hex digest using Web Crypto API.
  */
 async function hmacSha256Hex(secret, message) {
-  const enc = new TextEncoder();
   const key = await crypto.subtle.importKey(
     'raw',
-    enc.encode(secret),
+    SUBCONVERTER_TEXT_ENCODER.encode(secret),
     { name: 'HMAC', hash: 'SHA-256' },
     false,
     ['sign']
   );
-  const sig = await crypto.subtle.sign('HMAC', key, enc.encode(message));
+  const sig = await crypto.subtle.sign('HMAC', key, SUBCONVERTER_TEXT_ENCODER.encode(message));
   const bytes = new Uint8Array(sig);
   let hex = '';
   for (let i = 0; i < bytes.length; i++) {
@@ -200,19 +201,20 @@ export async function checkSubconverterBackend(
       },
       signal: controller.signal,
     });
-    const text = (await response.text()).trim();
-    const latencyMs = Date.now() - start;
-
     if (!response.ok) {
+      response.body?.cancel?.().catch(() => {});
       return {
         backend: normalized,
         ok: false,
         status: response.status,
-        latencyMs,
+        latencyMs: Date.now() - start,
         version: '',
         error: `HTTP ${response.status}`,
       };
     }
+
+    const text = (await response.text()).trim();
+    const latencyMs = Date.now() - start;
 
     if (!text || /^<!doctype\s+html/i.test(text) || /^<html[\s>]/i.test(text)) {
       return {
@@ -360,7 +362,7 @@ export function buildSubscriptionHeaders({
       ? `${safeName}${ext}`
       : safeName;
   const encoded = encodeURIComponent(displayName);
-  const asciiName = displayName.replace(/[^\x20-\x7E]/g, '_') || 'sub';
+  const asciiName = displayName.replace(/[^\x20-\x7E]|["\\]/g, '_') || 'sub';
 
   if (download) {
     headers.set(
@@ -473,8 +475,10 @@ const CLASH_BASE_DNS_BLOCK = `dns:
  * @returns {string}
  */
 export function patchClashConfig(rawYaml) {
-  let clashYaml = String(rawYaml ?? '').replace(/mode:\s*Rule\b/g, 'mode: rule');
-  if (!/^dns:\s*(?:\n|$)/m.test(clashYaml)) {
+  let clashYaml = String(rawYaml ?? '')
+    .replace(/^\uFEFF/, '')
+    .replace(/^mode:\s*Rule\b/gm, 'mode: rule');
+  if (!/^dns:\s*(?:\r?\n|$)/m.test(clashYaml)) {
     clashYaml = CLASH_BASE_DNS_BLOCK + clashYaml;
   }
   return clashYaml;

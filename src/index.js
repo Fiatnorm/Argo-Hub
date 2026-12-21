@@ -53,6 +53,23 @@ function unauthorizedResponse() {
     headers: {
       'Content-Type': 'text/html; charset=utf-8',
       'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    },
+  });
+}
+
+/**
+ * Return an HTML panel response with anti-referrer & nosniff security headers
+ * so external links never leak the secret `/{KEY}/` URL via `Referer`.
+ */
+function htmlResponse(html, status = 200) {
+  return new Response(html, {
+    status,
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Referrer-Policy': 'no-referrer',
+      'X-Content-Type-Options': 'nosniff',
     },
   });
 }
@@ -285,16 +302,21 @@ function checkTokenAuth(pathname, key) {
     };
   }
 
-  const prefix = `/${key}`;
-  if (decoded === prefix) {
-    return { ok: true, subPath: '', needsSlashRedirect: true, basePath: `${prefix}/` };
+  const candidate = decoded.slice(1, 1 + key.length);
+  const nextChar = decoded[1 + key.length];
+  if (candidate.length !== key.length || !timingSafeEqualStr(candidate, key)) {
+    return { ok: false };
   }
-  if (decoded.startsWith(`${prefix}/`)) {
+  const encodedBase = `/${key.split('/').map(encodeURIComponent).join('/')}/`;
+  if (nextChar === undefined) {
+    return { ok: true, subPath: '', needsSlashRedirect: true, basePath: encodedBase };
+  }
+  if (nextChar === '/') {
     return {
       ok: true,
-      subPath: decoded.slice(prefix.length + 1),
+      subPath: decoded.slice(key.length + 2),
       needsSlashRedirect: false,
-      basePath: `${prefix}/`,
+      basePath: encodedBase,
     };
   }
   return { ok: false };
@@ -468,13 +490,7 @@ export function createWorkerHandler({ fetchImpl = fetch } = {}) {
         missingPreferredIpUrl: true,
         subsUnlocked: false,
       });
-      return new Response(html, {
-        status: 503,
-        headers: {
-          'Content-Type': 'text/html; charset=utf-8',
-          'Cache-Control': 'no-store',
-        },
-      });
+      return htmlResponse(html, 503);
     }
 
     // Internal callback endpoint used ONLY by subconverter backend with daily rotating HMAC token
@@ -591,13 +607,7 @@ export function createWorkerHandler({ fetchImpl = fetch } = {}) {
         missingPreferredIpUrl: readiness.missingPreferredIpUrl,
         subsUnlocked: readiness.subsUnlocked,
       });
-      return new Response(html, {
-        status: 200,
-        headers: {
-          'Content-Type': 'text/html; charset=utf-8',
-          'Cache-Control': 'no-store',
-        },
-      });
+      return htmlResponse(html, 200);
     }
 
     // KV Config GET / POST API
@@ -750,6 +760,7 @@ export function createWorkerHandler({ fetchImpl = fetch } = {}) {
       } catch (err) {
         const msg = err?.message || '生成订阅失败';
         const isValidation =
+          !msg.startsWith('调用订阅转换后端全部失败') &&
           /未配置|仅接受|不是合法|仅允许|仅支持|不是有效的|未解析到|不包含目标格式支持/.test(
             msg
           );

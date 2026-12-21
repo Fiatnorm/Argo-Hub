@@ -336,8 +336,8 @@ export function parseDomainList(text) {
 
     if (!line || line.startsWith('//') || line.startsWith(';')) continue;
 
-    // Strip optional scheme or trailing path if user pasted a URL
-    line = line.replace(/^https?:\/\//i, '').split('/')[0].split(':')[0].trim().toLowerCase();
+    // Strip optional scheme, query, or trailing path if user pasted a URL
+    line = line.replace(/^https?:\/\//i, '').split(/[/?]/)[0].split(':')[0].trim().toLowerCase();
 
     if (!isValidDomain(line)) {
       stats.invalidSkipped++;
@@ -407,7 +407,55 @@ export function clearRemoteTextCache(fetchImpl = null) {
 }
 
 /**
- * Fetch remote text with GBK/UTF-8 encoding detection, 5MB size limit, timeout,
+ * Read a Response body into an ArrayBuffer while enforcing a strict byte limit,
+ * preventing unbounded memory buffering when `Content-Length` is absent or inaccurate.
+ * @param {Response} response
+ * @param {number} maxBytes
+ * @returns {Promise<ArrayBuffer>}
+ */
+async function readResponseBufferWithLimit(response, maxBytes) {
+  if (!response.body || typeof response.body.getReader !== 'function') {
+    const buffer = await response.arrayBuffer();
+    if (buffer.byteLength > maxBytes) {
+      throw new Error(`响应体积过大 (${Math.round(buffer.byteLength / 1024 / 1024)}MB，上限 5MB)`);
+    }
+    return buffer;
+  }
+
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`响应体积过大 (>${Math.round(maxBytes / 1024 / 1024)}MB，上限 5MB)`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    if (reader.releaseLock) {
+      try {
+        reader.releaseLock();
+      } catch {}
+    }
+  }
+
+  const combined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return combined.buffer;
+}
+
+/**
+ * Fetch remote text with GBK/UTF-8 encoding detection, streaming 5MB size limit, timeout,
  * isolate-level short-TTL memory caching, and in-flight request coalescing.
  * @param {string} url
  * @param {string} label
@@ -456,17 +504,16 @@ export async function fetchRemoteText(
         cf: { cacheTtl: 0 },
       });
       if (!response.ok) {
+        response.body?.cancel?.().catch(() => {});
         throw new Error(`HTTP ${response.status} ${response.statusText}`.trim());
       }
       const contentLengthHeader = Number(response.headers.get('content-length') || 0);
       if (Number.isFinite(contentLengthHeader) && contentLengthHeader > MAX_REMOTE_TEXT_BYTES) {
+        response.body?.cancel?.().catch(() => {});
         throw new Error(`响应体积过大 (${Math.round(contentLengthHeader / 1024 / 1024)}MB，上限 5MB)`);
       }
       const contentType = response.headers.get('content-type') || '';
-      const buffer = await response.arrayBuffer();
-      if (buffer.byteLength > MAX_REMOTE_TEXT_BYTES) {
-        throw new Error(`响应体积过大 (${Math.round(buffer.byteLength / 1024 / 1024)}MB，上限 5MB)`);
-      }
+      const buffer = await readResponseBufferWithLimit(response, MAX_REMOTE_TEXT_BYTES);
       const text = decodeResponseText(buffer, contentType);
 
       if (bucket && requestEpoch === remoteCacheEpoch) {

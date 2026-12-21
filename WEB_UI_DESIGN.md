@@ -18,7 +18,7 @@
 | 页面大标题 (`Status` / `Config`) 与弹窗标题 (`QR`) | 英文 | 英文 |
 | 订阅表头 (`File` / `Format` / `Size` / `QR` / `Copy` / `Open` / `Download`) | 英文 | 英文 |
 | **全局所有按钮**（`Open Cloudflare ↗`、`Go to Config`、`Check again`、`Save`、`Reset`、`QR`、`Copy`、`Open`、`Download`） | **英文** | **英文** |
-| 状态徽标、检查项副标题、引导步骤、表单标签、提示文案与 Toast 反馈 | 中文（如 `运行正常` / `检查中` / `检查异常` / `已配置` / `未配置` / `锁定` / `已解锁` / `必填` / `选填` / `已保存`） | 英文（如 `Healthy` / `Checking` / `Issues` / `Configured` / `Missing` / `Locked` / `Unlocked` / `Required` / `Optional` / `Saved`） |
+| 状态徽标、检查项副标题、引导步骤、表单标签、提示文案与 Toast 反馈 | 中文（如 `运行正常` / `检查中` / `检查异常` / `已配置` / `未配置` / `锁定` / `已解锁` / `不可用` / `必填` / `选填` / `已保存`） | 英文（如 `Healthy` / `Checking` / `Issues` / `Configured` / `Missing` / `Locked` / `Unlocked` / `Unavailable` / `Required` / `Optional` / `Saved`） |
 
 > 协议徽标固定为 `VLESS · VMess · Trojan · XHTTP · SS`；`auto` 行的大小固定显示 `By client`；8 项运行检查卡标题固定英文。
 
@@ -55,7 +55,7 @@
 
 - `Open Cloudflare ↗` 在新标签页打开 `https://dash.cloudflare.com/`。
 - 检查时间位于操作按钮右侧（`检查时间 · HH:MM:SS` / `Checked at · HH:MM:SS`）。
-- 客户端请求统一使用基于 `AbortController` 的 `fetchWithTimeout`（15s 超时），兼容旧版浏览器与 WebView。
+- 客户端全部 API 与探测请求统一使用基于 `AbortController` 的 `fetchWithTimeout`（15s 超时，无参 `abort()` 兼容旧版浏览器与 WebView），并通过 `sizeEpoch` 防止保存/重置配置后旧请求回写过期大小或状态快照；页面 `<head>` 声明 `referrer=no-referrer` 防止点击外链泄露访问路径。
 
 ### 2. Config（配置页）
 

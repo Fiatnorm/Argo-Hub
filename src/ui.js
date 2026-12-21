@@ -180,6 +180,7 @@ export function renderSubscriptionPanel({
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="light dark">
+<meta name="referrer" content="no-referrer">
 ${effectiveStartupLocked ? '' : `<base href="${safeBasePath}">`}
 <title>AGH 订阅中心</title>
 <link rel="icon" type="image/png" media="(prefers-color-scheme: light)" href="${lightIconHref}">
@@ -603,6 +604,7 @@ const WORDS = {
     tilePreferredIp: '优选地址',
     fallbackTag: '（兜底）',
     fallbackLabel: 'Fallback',
+    unavailableLabel: '不可用',
     autoSelectedTag: '自动优选',
     readyLabel: '已就绪',
     boundLabel: '已绑定',
@@ -671,6 +673,7 @@ const WORDS = {
     tilePreferredIp: 'Preferred IPs',
     fallbackTag: ' (fallback)',
     fallbackLabel: 'Fallback',
+    unavailableLabel: 'Unavailable',
     autoSelectedTag: 'Auto',
     readyLabel: 'Ready',
     boundLabel: 'Bound',
@@ -706,12 +709,13 @@ let activeModalUrl = '';
 let feedbackTimer;
 let sizesLoaded = false;
 let sizesLoading = false;
+let sizeEpoch = 0;
 let lastStatusSnapshot = null;
 const byteEncoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
 
 async function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(new DOMException('Timeout', 'TimeoutError')), timeoutMs);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     return await fetch(url, { ...options, signal: controller.signal });
   } finally {
@@ -745,7 +749,9 @@ function setSizeCell(route, bytes) {
 }
 
 function resetSizes() {
+  sizeEpoch += 1;
   sizesLoaded = false;
+  sizesLoading = false;
   lastStatusSnapshot = null;
   for (const k of ['raw', 'base64', 'clash', 'sing-box']) {
     const el = document.querySelector('[data-size-for="' + k + '"]');
@@ -758,24 +764,29 @@ async function loadSubscriptionSizes(force = false) {
   if (sizesLoading) return;
   if (sizesLoaded && !force) return;
   sizesLoading = true;
+  const epoch = sizeEpoch;
   const routes = ['raw', 'base64', 'clash', 'sing-box'];
   await Promise.allSettled(
     routes.map(async (route) => {
       try {
         const res = await fetchWithTimeout(route, { cache: 'no-store' }, 15000);
+        if (epoch !== sizeEpoch) return;
         if (!res.ok) {
           setSizeCell(route, null);
           return;
         }
         const body = await res.text();
+        if (epoch !== sizeEpoch) return;
         setSizeCell(route, body.length > 0 ? measureBytes(body) : 0);
       } catch {
-        setSizeCell(route, null);
+        if (epoch === sizeEpoch) setSizeCell(route, null);
       }
     })
   );
-  sizesLoaded = true;
-  sizesLoading = false;
+  if (epoch === sizeEpoch) {
+    sizesLoaded = true;
+    sizesLoading = false;
+  }
 }
 
 function isValidHttpUrlClient(value) {
@@ -1057,7 +1068,7 @@ function renderConfigRequiredStatus() {
 async function loadConfigFromServer() {
   if (currentState.startupLocked) return;
   try {
-    const res = await fetch('api/config', { cache: 'no-store' });
+    const res = await fetchWithTimeout('api/config', { cache: 'no-store' }, 15000);
     const data = await res.json();
     if (res.ok && data.ok) {
       currentState = {
@@ -1125,11 +1136,11 @@ document.getElementById('config-form').addEventListener('submit', async (e) => {
     subName: document.getElementById('cfg-sub-name').value.trim(),
   };
   try {
-    const res = await fetch('api/config', {
+    const res = await fetchWithTimeout('api/config', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
-    });
+    }, 15000);
     const data = await res.json();
     if (!res.ok || !data.ok) {
       const errMsg = (data && data.error) || tr('saveFailed');
@@ -1168,7 +1179,7 @@ document.getElementById('reset-config-btn').addEventListener('click', async () =
   const resetBtn = document.getElementById('reset-config-btn');
   resetBtn.disabled = true;
   try {
-    const res = await fetch('api/config/reset', { method: 'POST' });
+    const res = await fetchWithTimeout('api/config/reset', { method: 'POST' }, 15000);
     const data = await res.json();
     if (!res.ok || !data.ok) {
       const errMsg = (data && data.error) || tr('resetFailed');
@@ -1235,7 +1246,7 @@ function renderStatusSnapshot({ meta, metaError, probeResults, checkedAt }) {
         : null;
       backendVal = bc.ok
         ? host + (activeCheck ? ' · ' + activeCheck.latencyMs + 'ms' : '') + (bc.usedFallback ? tr('fallbackTag') : '')
-        : host + ' · Unavailable';
+        : host + ' · ' + tr('unavailableLabel');
     } else {
       backendVal = meta.subConverterBackend
         ? meta.subConverterBackend.replace(/^https?:\\/\\//, '')
@@ -1273,7 +1284,7 @@ function renderStatusSnapshot({ meta, metaError, probeResults, checkedAt }) {
       label: 'Converter',
       state: bc.ok ? (bc.usedFallback ? 'warn' : 'ok') : 'error',
       ok: bc.ok,
-      reason: bc.ok ? (bc.usedFallback ? tr('fallbackLabel') : '') : 'Unavailable',
+      reason: bc.ok ? (bc.usedFallback ? tr('fallbackLabel') : '') : tr('unavailableLabel'),
     };
   } else {
     converterTile = {
@@ -1331,6 +1342,7 @@ async function checkStatus() {
   }
   if (checkRunning) return;
   checkRunning = true;
+  const epoch = sizeEpoch;
   const recheckBtn = document.getElementById('recheck');
   recheckBtn.disabled = true;
   recheckBtn.onclick = checkStatus;
@@ -1411,22 +1423,22 @@ async function checkStatus() {
           if (!body.trim().split(/\\r?\\n/).every((l) => /^(vless|vmess|trojan|ss):\\/\\//.test(l))) {
             throw Error('Invalid raw node URI');
           }
-          setSizeCell('raw', measureBytes(body));
+          if (epoch === sizeEpoch) setSizeCell('raw', measureBytes(body));
         }
         if (path === 'base64') {
           if (!/^(vless|vmess|trojan|ss):\\/\\//.test(atob(body.trim()))) {
             throw Error('Invalid Base64');
           }
-          setSizeCell('base64', measureBytes(body));
+          if (epoch === sizeEpoch) setSizeCell('base64', measureBytes(body));
         }
         if (path === 'sing-box') {
           const data = JSON.parse(body);
           if (!Array.isArray(data.outbounds)) throw Error('Invalid outbounds');
-          setSizeCell('sing-box', measureBytes(body));
+          if (epoch === sizeEpoch) setSizeCell('sing-box', measureBytes(body));
         }
         if (path === 'clash') {
           if (!/^proxies:/m.test(body)) throw Error('Invalid Clash YAML');
-          setSizeCell('clash', measureBytes(body));
+          if (epoch === sizeEpoch) setSizeCell('clash', measureBytes(body));
         }
         if (path === 'auto-qr.svg' && !body.includes('<svg')) {
           throw Error('Invalid SVG');
@@ -1445,6 +1457,11 @@ async function checkStatus() {
       }
     })
   );
+  if (epoch !== sizeEpoch) {
+    checkRunning = false;
+    recheckBtn.disabled = false;
+    return;
+  }
   if (probeResults.slice(0, 4).every((r) => r.ok)) {
     sizesLoaded = true;
   }

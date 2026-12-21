@@ -5,6 +5,7 @@ import {
   DEFAULT_SUB_CONVERTER_BACKENDS,
   DEFAULTS,
   resolveConfig,
+  validateConfigPayload,
   validateRawNodeUrl,
 } from '../src/config.js';
 import {
@@ -30,6 +31,7 @@ import {
   restoreRedactedString,
 } from '../src/protocols.js';
 import {
+  buildSubscriptionHeaders,
   buildSubconverterUrl,
   checkSubconverterBackend,
   detectAdaptiveFormat,
@@ -185,11 +187,12 @@ describe('Preferred IP & Domain parsing (no non-TLS port filtering)', () => {
       # domains
       a.example.com#primary
       https://B.example.com/path
+      https://d.example.com?foo=bar
       c.example.com
       a.example.com
       invalid domain with spaces
     `);
-    assert.deepEqual(domains, ['a.example.com', 'b.example.com', 'c.example.com']);
+    assert.deepEqual(domains, ['a.example.com', 'b.example.com', 'd.example.com', 'c.example.com']);
   });
 
   it('expands wildcard * domains randomly to valid hostnames', () => {
@@ -265,6 +268,28 @@ describe('Preferred IP & Domain parsing (no non-TLS port filtering)', () => {
       () => fetchRemoteText('https://origin.example.com/huge', 'RAW_NODE_URL', bigFetch),
       /上限 5MB/
     );
+
+    // Streaming response exceeding 5MB without Content-Length header must abort & cancel cleanly
+    let cancelled = false;
+    let emitted = 0;
+    const streamBigFetch = async () => {
+      const stream = new ReadableStream({
+        pull(controller) {
+          emitted += 1;
+          controller.enqueue(new Uint8Array(3 * 1024 * 1024));
+          if (emitted >= 5) controller.close();
+        },
+        cancel() {
+          cancelled = true;
+        },
+      });
+      return new Response(stream, { status: 200 });
+    };
+    await assert.rejects(
+      () => fetchRemoteText('https://origin.example.com/stream-huge', 'RAW_NODE_URL', streamBigFetch),
+      /上限 5MB/
+    );
+    assert.equal(cancelled, true);
   });
 
   it('coalesces in-flight fetches, caches briefly, skips caching errors, and clears on invalidation', async () => {
@@ -348,16 +373,33 @@ describe('Allocation, naming, sorting & balanced SNI pool', () => {
       assert.ok(rank[p.node.remark] >= lastIdx);
       lastIdx = rank[p.node.remark];
     }
+
+    // All preferred IPs used exactly once, and shuffled rather than sequential
+    const inputHosts = ips.map((ip) => ip.host);
+    const assignedHosts = plan.map((p) => p.target.host);
+    assert.deepEqual([...assignedHosts].sort(), [...inputHosts].sort());
+    assert.notDeepEqual(assignedHosts, inputHosts);
+    // Input array must not be mutated
+    assert.deepEqual(ips.map((ip) => ip.host), inputHosts);
   });
 
-  it('M < N: random M distinct nodes get IP + -01, remaining N-M keep original address & name', () => {
+  it('M < N: random M distinct nodes get shuffled IP + -01, remaining N-M keep original address & name', () => {
     const nodes = makeNodes(['N1', 'N2', 'N3', 'N4', 'N5']);
-    const ips = makeIps(2);
+    const ips = makeIps(4);
     const plan = allocatePreferredIPs(nodes, ips, createRng(99));
 
     assert.equal(plan.length, 5);
-    assert.equal(plan.filter((p) => p.usedPreferred).length, 2);
-    assert.equal(plan.filter((p) => !p.usedPreferred).length, 3);
+    const used = plan.filter((p) => p.usedPreferred);
+    assert.equal(used.length, 4);
+    assert.equal(plan.filter((p) => !p.usedPreferred).length, 1);
+    assert.deepEqual(
+      used.map((p) => p.target.host).sort(),
+      ips.map((ip) => ip.host).sort()
+    );
+    assert.notDeepEqual(
+      used.map((p) => p.target.host),
+      ips.map((ip) => ip.host)
+    );
   });
 
   it('balanced domain pool guarantees |count(a) - count(b)| <= 1', () => {
@@ -416,6 +458,11 @@ describe('All 5 protocol parsers & mutators', () => {
     assert.equal(decoded.sni, customDomain);
     assert.equal(decoded.host, customDomain);
     assert.equal(decoded.ps, 'AGS-Vm-日本-01');
+
+    // Multi-line Base64 decodes cleanly; JSON-array VMess payload is rejected
+    const wrapped = base64EncodeUtf8('hello-世界-123456').match(/.{1,6}/g).join('\n');
+    assert.equal(base64DecodeUtf8(wrapped), 'hello-世界-123456');
+    assert.throws(() => parseNodeUri(`vmess://${base64EncodeUtf8('[]')}`), /有效 JSON 对象/);
   });
 
   it('ss+ws: rewrites both host and servername inside v2ray-plugin', () => {
@@ -535,12 +582,21 @@ describe('Subconverter probe, fallback & QR generator', () => {
     assert.ok(!patched.includes('mode: Rule'));
     assert.ok(/^dns:\n\s+enable: true/m.test(patched));
 
-    // Existing dns: block must not be duplicated
-    const withDns = 'mode: Rule\ndns:\n  enable: false\nproxies:\n  - name: n1\n';
+    // Existing dns: block must not be duplicated; inline "mode: Rule" inside names stays untouched
+    const withDns = '\uFEFFmode: Rule\r\ndns:\r\n  enable: false\r\nproxies:\r\n  - name: "foo mode: Rule"\r\n';
     const patchedExisting = patchClashConfig(withDns);
     assert.equal((patchedExisting.match(/^dns:/gm) || []).length, 1);
-    assert.ok(patchedExisting.includes('mode: rule'));
+    assert.ok(patchedExisting.startsWith('mode: rule\r\n'));
+    assert.ok(patchedExisting.includes('name: "foo mode: Rule"'));
     assert.ok(patchedExisting.includes('enable: false'));
+
+    // Quotes & backslashes in subName are sanitized in ASCII filename header
+    const hdrs = buildSubscriptionHeaders({
+      subName: 'My"Sub\\Name',
+      filename: 'clash.yaml',
+      download: true,
+    });
+    assert.ok(hdrs.get('Content-Disposition').includes('filename="My_Sub_Name.yaml"'));
   });
 
   it('redacts and restores node credentials, domains, and paths across all 5 protocols', () => {
@@ -1094,10 +1150,18 @@ describe('Worker integration tests (AGH / Argo-Hub)', () => {
       'AGH-Test'
     );
     const lines = (await rawInline.text()).trim().split('\n');
-    // All 6 IPs kept including 24433 and 8080!
+    // All 6 IPs kept including 24433 and 8080 (inspect decoded VMess JSON port if shuffled onto vmess)
     assert.equal(lines.length, 6);
-    assert.ok(lines.some((l) => l.includes(':24433')));
-    assert.ok(lines.some((l) => l.includes(':8080')));
+    const hasPort = (port) =>
+      lines.some((l) => {
+        if (l.startsWith('vmess://')) {
+          const obj = JSON.parse(base64DecodeUtf8(l.slice('vmess://'.length)));
+          return String(obj.port) === String(port);
+        }
+        return l.includes(`:${port}`);
+      });
+    assert.ok(hasPort(24433));
+    assert.ok(hasPort(8080));
 
     // Explicit ?download=1 -> attachment
     const rawDl = await handle(new Request('https://worker.test/s3cr3t-t0k3n/raw?download=1'), env);
@@ -1319,6 +1383,29 @@ describe('Worker integration tests (AGH / Argo-Hub)', () => {
     const body = await res.text();
     assert.ok(body.includes('mode: rule'));
     assert.ok(/^dns:\n\s+enable: true/m.test(body));
+
+    // When all subconverter backends return invalid YAML, status must be 502 (not 400)
+    const badAllHandle = createWorkerHandler({
+      fetchImpl: async (input) => {
+        const urlStr = typeof input === 'string' ? input : input.url;
+        if (urlStr === 'https://origin.example.com/nodes-source') {
+          return new Response(mockRaw, { status: 200 });
+        }
+        if (urlStr === 'https://origin.example.com/ips.txt') {
+          return new Response(mockIps, { status: 200 });
+        }
+        if (urlStr.endsWith('/version')) {
+          return new Response('subconverter v0.9.0', { status: 200 });
+        }
+        if (urlStr.includes('/sub?')) {
+          return new Response('not yaml at all', { status: 200 });
+        }
+        return new Response('Not Found', { status: 404 });
+      },
+    });
+    const badAllRes = await badAllHandle(new Request('https://worker.test/cl-tok/clash'), env);
+    assert.equal(badAllRes.status, 502);
+    assert.ok((await badAllRes.text()).includes('调用订阅转换后端全部失败'));
   });
 
   it('prevents subconverter recursion on /auto route', async () => {
@@ -1347,7 +1434,10 @@ describe('Worker integration tests (AGH / Argo-Hub)', () => {
     const env = { KEY: 's3cr3t-t0k3n', KV: createMockKV() };
     const htmlRes = await handle(new Request('https://worker.test/s3cr3t-t0k3n/'), env);
     assert.equal(htmlRes.status, 200);
+    assert.equal(htmlRes.headers.get('Referrer-Policy'), 'no-referrer');
+    assert.equal(htmlRes.headers.get('X-Content-Type-Options'), 'nosniff');
     const html = await htmlRes.text();
+    assert.ok(html.includes('<meta name="referrer" content="no-referrer">'));
     assert.ok(html.includes('<base href="/s3cr3t-t0k3n/">'));
     assert.ok(html.includes('AGH 订阅中心'));
     assert.ok(html.includes('id="config-form"'));
@@ -1455,7 +1545,7 @@ describe('Worker integration tests (AGH / Argo-Hub)', () => {
     }
   });
 
-  it('exposes unified defaults for AGH / Argo-Hub and fallback backends', () => {
+  it('exposes unified defaults, env fallback on empty optional fields, and slash-containing KEY auth', async () => {
     const cfg = resolveConfig({ KEY: 'x' });
     assert.equal(cfg.subName, 'Argo-Hub');
     assert.equal(DEFAULTS.SUB_NAME, 'Argo-Hub');
@@ -1463,5 +1553,31 @@ describe('Worker integration tests (AGH / Argo-Hub)', () => {
       'https://api.v1.mk',
       'https://url.v1.mk',
     ]);
+
+    // Empty optional subName / subConverterConfig stay empty in KV so env defaults remain active
+    const validated = validateConfigPayload({
+      rawNodeUrl: 'https://origin.example.com/nodes-source',
+      preferredIpUrl: 'https://origin.example.com/ips.txt',
+      subConverterConfig: '',
+      subName: '',
+    });
+    assert.equal(validated.subName, '');
+    assert.equal(validated.subConverterConfig, '');
+    const withEnv = resolveConfig(
+      { KEY: 'x', SUB_NAME: 'EnvSub', SUB_CONVERTER_CONFIG: 'https://cfg.example.com/a.ini' },
+      validated
+    );
+    assert.equal(withEnv.subName, 'EnvSub');
+    assert.equal(withEnv.subConverterConfig, 'https://cfg.example.com/a.ini');
+
+    // Multi-segment KEY containing '/' authenticates cleanly and redirects missing trailing slash
+    const slashEnv = { KEY: 'team/secret-key', KV: createMockKV() };
+    const redir = await handle(new Request('https://worker.test/team/secret-key'), slashEnv);
+    assert.equal(redir.status, 302);
+    assert.equal(redir.headers.get('Location'), 'https://worker.test/team/secret-key/');
+    const okRes = await handle(new Request('https://worker.test/team/secret-key/'), slashEnv);
+    assert.equal(okRes.status, 200);
+    const badRes = await handle(new Request('https://worker.test/team/secret-key-extra/'), slashEnv);
+    assert.equal(badRes.status, 404);
   });
 });

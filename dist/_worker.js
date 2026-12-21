@@ -373,10 +373,7 @@ function validateConfigPayload(payload) {
       'SUB_CONVERTER_CONFIG'
     ).toString();
   } else {
-    sanitized.subConverterConfig = DEFAULTS.SUB_CONVERTER_CONFIG;
-  }
-  if (!sanitized.subName) {
-    sanitized.subName = DEFAULTS.SUB_NAME;
+    sanitized.subConverterConfig = '';
   }
 
   return sanitized;
@@ -792,8 +789,8 @@ function parseDomainList(text) {
 
     if (!line || line.startsWith('//') || line.startsWith(';')) continue;
 
-    // Strip optional scheme or trailing path if user pasted a URL
-    line = line.replace(/^https?:\/\//i, '').split('/')[0].split(':')[0].trim().toLowerCase();
+    // Strip optional scheme, query, or trailing path if user pasted a URL
+    line = line.replace(/^https?:\/\//i, '').split(/[/?]/)[0].split(':')[0].trim().toLowerCase();
 
     if (!isValidDomain(line)) {
       stats.invalidSkipped++;
@@ -863,7 +860,55 @@ function clearRemoteTextCache(fetchImpl = null) {
 }
 
 /**
- * Fetch remote text with GBK/UTF-8 encoding detection, 5MB size limit, timeout,
+ * Read a Response body into an ArrayBuffer while enforcing a strict byte limit,
+ * preventing unbounded memory buffering when `Content-Length` is absent or inaccurate.
+ * @param {Response} response
+ * @param {number} maxBytes
+ * @returns {Promise<ArrayBuffer>}
+ */
+async function readResponseBufferWithLimit(response, maxBytes) {
+  if (!response.body || typeof response.body.getReader !== 'function') {
+    const buffer = await response.arrayBuffer();
+    if (buffer.byteLength > maxBytes) {
+      throw new Error(`响应体积过大 (${Math.round(buffer.byteLength / 1024 / 1024)}MB，上限 5MB)`);
+    }
+    return buffer;
+  }
+
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`响应体积过大 (>${Math.round(maxBytes / 1024 / 1024)}MB，上限 5MB)`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    if (reader.releaseLock) {
+      try {
+        reader.releaseLock();
+      } catch {}
+    }
+  }
+
+  const combined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return combined.buffer;
+}
+
+/**
+ * Fetch remote text with GBK/UTF-8 encoding detection, streaming 5MB size limit, timeout,
  * isolate-level short-TTL memory caching, and in-flight request coalescing.
  * @param {string} url
  * @param {string} label
@@ -912,17 +957,16 @@ async function fetchRemoteText(
         cf: { cacheTtl: 0 },
       });
       if (!response.ok) {
+        response.body?.cancel?.().catch(() => {});
         throw new Error(`HTTP ${response.status} ${response.statusText}`.trim());
       }
       const contentLengthHeader = Number(response.headers.get('content-length') || 0);
       if (Number.isFinite(contentLengthHeader) && contentLengthHeader > MAX_REMOTE_TEXT_BYTES) {
+        response.body?.cancel?.().catch(() => {});
         throw new Error(`响应体积过大 (${Math.round(contentLengthHeader / 1024 / 1024)}MB，上限 5MB)`);
       }
       const contentType = response.headers.get('content-type') || '';
-      const buffer = await response.arrayBuffer();
-      if (buffer.byteLength > MAX_REMOTE_TEXT_BYTES) {
-        throw new Error(`响应体积过大 (${Math.round(buffer.byteLength / 1024 / 1024)}MB，上限 5MB)`);
-      }
+      const buffer = await readResponseBufferWithLimit(response, MAX_REMOTE_TEXT_BYTES);
       const text = decodeResponseText(buffer, contentType);
 
       if (bucket && requestEpoch === remoteCacheEpoch) {
@@ -1010,12 +1054,14 @@ function formatSequence(seq) {
  * Allocate preferred IPs to raw nodes according to specification 3.1:
  *
  * Let M = preferredIPs.length, N = rawNodes.length.
+ * Preferred IPs are shuffled uniformly via Fisher-Yates before assignment so
+ * protocols/nodes receive a randomized even share instead of sequential slices.
  * - M >= N:
  *   1. Each node gets floor(M / N) preferred IPs.
  *   2. Remaining M % N preferred IPs are assigned to M % N distinct randomly chosen nodes.
  *   3. Each generated node is named `${originalName}-${pad2(seq)}` starting from `01`.
  * - M < N:
- *   1. Randomly pick M distinct nodes; each gets 1 preferred IP and is named `${originalName}-01`.
+ *   1. Randomly pick M distinct nodes; each gets 1 shuffled preferred IP and is named `${originalName}-01`.
  *   2. Remaining N - M nodes keep their ORIGINAL address/port AND ORIGINAL name (no suffix).
  * - Output ordering:
  *   Ordered by original node index (0..N-1), with each node's variants strictly ascending -01, -02, -03...
@@ -1038,6 +1084,7 @@ function allocatePreferredIPs(rawNodes, preferredIPs, rng = Math.random) {
     }));
   }
 
+  const shuffledIPs = fisherYatesShuffle(preferredIPs, rng);
   const plan = [];
 
   if (M >= N) {
@@ -1052,7 +1099,7 @@ function allocatePreferredIPs(rawNodes, preferredIPs, rng = Math.random) {
       for (let seq = 1; seq <= count; seq++) {
         plan.push({
           node,
-          target: preferredIPs[ipCursor++],
+          target: shuffledIPs[ipCursor++],
           remark: `${node.remark}-${formatSequence(seq)}`,
           usedPreferred: true,
         });
@@ -1067,7 +1114,7 @@ function allocatePreferredIPs(rawNodes, preferredIPs, rng = Math.random) {
       if (selectedSet.has(i)) {
         plan.push({
           node,
-          target: preferredIPs[ipCursor++],
+          target: shuffledIPs[ipCursor++],
           remark: `${node.remark}-01`,
           usedPreferred: true,
         });
@@ -1131,11 +1178,14 @@ function buildBalancedDomainPool(domains, totalNodes, rng = Math.random) {
  */
 
 
+const PROTOCOLS_TEXT_ENCODER = new TextEncoder();
+const PROTOCOLS_TEXT_DECODER = new TextDecoder('utf-8');
+
 /**
- * UTF-8 safe Base64 decode (handles standard, URL-safe `-`/`_`, and missing `=`).
+ * UTF-8 safe Base64 decode (handles standard, URL-safe `-`/`_`, whitespace, and missing `=`).
  */
 function base64DecodeUtf8(input) {
-  let clean = String(input || '').trim().replace(/-/g, '+').replace(/_/g, '/');
+  let clean = String(input || '').replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
   const padLen = clean.length % 4;
   if (padLen === 2) clean += '==';
   else if (padLen === 3) clean += '=';
@@ -1147,14 +1197,14 @@ function base64DecodeUtf8(input) {
   for (let i = 0; i < binary.length; i++) {
     bytes[i] = binary.charCodeAt(i);
   }
-  return new TextDecoder('utf-8').decode(bytes);
+  return PROTOCOLS_TEXT_DECODER.decode(bytes);
 }
 
 /**
  * UTF-8 safe Base64 encode (standard Base64 with `=` padding).
  */
 function base64EncodeUtf8(input) {
-  const bytes = new TextEncoder().encode(String(input ?? ''));
+  const bytes = PROTOCOLS_TEXT_ENCODER.encode(String(input ?? ''));
   let binary = '';
   const chunkSize = 0x8000;
   for (let i = 0; i < bytes.length; i += chunkSize) {
@@ -1311,7 +1361,7 @@ function parseVmessUri(uri) {
   const jsonText = base64DecodeUtf8(b64Part);
   const obj = JSON.parse(jsonText);
 
-  if (!obj || typeof obj !== 'object') {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
     throw new Error('vmess 节点解码后不是有效 JSON 对象');
   }
 
@@ -1885,19 +1935,20 @@ function buildNodeUri(node, target, remark, customDomain = null) {
 
 
 
+const SUBCONVERTER_TEXT_ENCODER = new TextEncoder();
+
 /**
  * Compute HMAC-SHA256 hex digest using Web Crypto API.
  */
 async function hmacSha256Hex(secret, message) {
-  const enc = new TextEncoder();
   const key = await crypto.subtle.importKey(
     'raw',
-    enc.encode(secret),
+    SUBCONVERTER_TEXT_ENCODER.encode(secret),
     { name: 'HMAC', hash: 'SHA-256' },
     false,
     ['sign']
   );
-  const sig = await crypto.subtle.sign('HMAC', key, enc.encode(message));
+  const sig = await crypto.subtle.sign('HMAC', key, SUBCONVERTER_TEXT_ENCODER.encode(message));
   const bytes = new Uint8Array(sig);
   let hex = '';
   for (let i = 0; i < bytes.length; i++) {
@@ -2067,19 +2118,20 @@ async function checkSubconverterBackend(
       },
       signal: controller.signal,
     });
-    const text = (await response.text()).trim();
-    const latencyMs = Date.now() - start;
-
     if (!response.ok) {
+      response.body?.cancel?.().catch(() => {});
       return {
         backend: normalized,
         ok: false,
         status: response.status,
-        latencyMs,
+        latencyMs: Date.now() - start,
         version: '',
         error: `HTTP ${response.status}`,
       };
     }
+
+    const text = (await response.text()).trim();
+    const latencyMs = Date.now() - start;
 
     if (!text || /^<!doctype\s+html/i.test(text) || /^<html[\s>]/i.test(text)) {
       return {
@@ -2227,7 +2279,7 @@ function buildSubscriptionHeaders({
       ? `${safeName}${ext}`
       : safeName;
   const encoded = encodeURIComponent(displayName);
-  const asciiName = displayName.replace(/[^\x20-\x7E]/g, '_') || 'sub';
+  const asciiName = displayName.replace(/[^\x20-\x7E]|["\\]/g, '_') || 'sub';
 
   if (download) {
     headers.set(
@@ -2340,8 +2392,10 @@ const CLASH_BASE_DNS_BLOCK = `dns:
  * @returns {string}
  */
 function patchClashConfig(rawYaml) {
-  let clashYaml = String(rawYaml ?? '').replace(/mode:\s*Rule\b/g, 'mode: rule');
-  if (!/^dns:\s*(?:\n|$)/m.test(clashYaml)) {
+  let clashYaml = String(rawYaml ?? '')
+    .replace(/^\uFEFF/, '')
+    .replace(/^mode:\s*Rule\b/gm, 'mode: rule');
+  if (!/^dns:\s*(?:\r?\n|$)/m.test(clashYaml)) {
     clashYaml = CLASH_BASE_DNS_BLOCK + clashYaml;
   }
   return clashYaml;
@@ -3159,7 +3213,7 @@ function chooseVersion(byteLen) {
     const capacityBytes = Math.floor((totalData * 8 - 4 - countBits) / 8);
     if (byteLen <= capacityBytes) return v;
   }
-  throw new Error('QR 内容过长（超过 520 字节），请缩短 URL 或减少覆写参数');
+  throw new Error('QR 内容过长（超过 520 字节），请缩短域名或 KEY 长度');
 }
 
 function buildDataCodewords(bytes, version) {
@@ -3692,6 +3746,7 @@ function renderSubscriptionPanel({
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="light dark">
+<meta name="referrer" content="no-referrer">
 ${effectiveStartupLocked ? '' : `<base href="${safeBasePath}">`}
 <title>AGH 订阅中心</title>
 <link rel="icon" type="image/png" media="(prefers-color-scheme: light)" href="${lightIconHref}">
@@ -4115,6 +4170,7 @@ const WORDS = {
     tilePreferredIp: '优选地址',
     fallbackTag: '（兜底）',
     fallbackLabel: 'Fallback',
+    unavailableLabel: '不可用',
     autoSelectedTag: '自动优选',
     readyLabel: '已就绪',
     boundLabel: '已绑定',
@@ -4183,6 +4239,7 @@ const WORDS = {
     tilePreferredIp: 'Preferred IPs',
     fallbackTag: ' (fallback)',
     fallbackLabel: 'Fallback',
+    unavailableLabel: 'Unavailable',
     autoSelectedTag: 'Auto',
     readyLabel: 'Ready',
     boundLabel: 'Bound',
@@ -4218,12 +4275,13 @@ let activeModalUrl = '';
 let feedbackTimer;
 let sizesLoaded = false;
 let sizesLoading = false;
+let sizeEpoch = 0;
 let lastStatusSnapshot = null;
 const byteEncoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
 
 async function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(new DOMException('Timeout', 'TimeoutError')), timeoutMs);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     return await fetch(url, { ...options, signal: controller.signal });
   } finally {
@@ -4257,7 +4315,9 @@ function setSizeCell(route, bytes) {
 }
 
 function resetSizes() {
+  sizeEpoch += 1;
   sizesLoaded = false;
+  sizesLoading = false;
   lastStatusSnapshot = null;
   for (const k of ['raw', 'base64', 'clash', 'sing-box']) {
     const el = document.querySelector('[data-size-for="' + k + '"]');
@@ -4270,24 +4330,29 @@ async function loadSubscriptionSizes(force = false) {
   if (sizesLoading) return;
   if (sizesLoaded && !force) return;
   sizesLoading = true;
+  const epoch = sizeEpoch;
   const routes = ['raw', 'base64', 'clash', 'sing-box'];
   await Promise.allSettled(
     routes.map(async (route) => {
       try {
         const res = await fetchWithTimeout(route, { cache: 'no-store' }, 15000);
+        if (epoch !== sizeEpoch) return;
         if (!res.ok) {
           setSizeCell(route, null);
           return;
         }
         const body = await res.text();
+        if (epoch !== sizeEpoch) return;
         setSizeCell(route, body.length > 0 ? measureBytes(body) : 0);
       } catch {
-        setSizeCell(route, null);
+        if (epoch === sizeEpoch) setSizeCell(route, null);
       }
     })
   );
-  sizesLoaded = true;
-  sizesLoading = false;
+  if (epoch === sizeEpoch) {
+    sizesLoaded = true;
+    sizesLoading = false;
+  }
 }
 
 function isValidHttpUrlClient(value) {
@@ -4569,7 +4634,7 @@ function renderConfigRequiredStatus() {
 async function loadConfigFromServer() {
   if (currentState.startupLocked) return;
   try {
-    const res = await fetch('api/config', { cache: 'no-store' });
+    const res = await fetchWithTimeout('api/config', { cache: 'no-store' }, 15000);
     const data = await res.json();
     if (res.ok && data.ok) {
       currentState = {
@@ -4637,11 +4702,11 @@ document.getElementById('config-form').addEventListener('submit', async (e) => {
     subName: document.getElementById('cfg-sub-name').value.trim(),
   };
   try {
-    const res = await fetch('api/config', {
+    const res = await fetchWithTimeout('api/config', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
-    });
+    }, 15000);
     const data = await res.json();
     if (!res.ok || !data.ok) {
       const errMsg = (data && data.error) || tr('saveFailed');
@@ -4680,7 +4745,7 @@ document.getElementById('reset-config-btn').addEventListener('click', async () =
   const resetBtn = document.getElementById('reset-config-btn');
   resetBtn.disabled = true;
   try {
-    const res = await fetch('api/config/reset', { method: 'POST' });
+    const res = await fetchWithTimeout('api/config/reset', { method: 'POST' }, 15000);
     const data = await res.json();
     if (!res.ok || !data.ok) {
       const errMsg = (data && data.error) || tr('resetFailed');
@@ -4747,7 +4812,7 @@ function renderStatusSnapshot({ meta, metaError, probeResults, checkedAt }) {
         : null;
       backendVal = bc.ok
         ? host + (activeCheck ? ' · ' + activeCheck.latencyMs + 'ms' : '') + (bc.usedFallback ? tr('fallbackTag') : '')
-        : host + ' · Unavailable';
+        : host + ' · ' + tr('unavailableLabel');
     } else {
       backendVal = meta.subConverterBackend
         ? meta.subConverterBackend.replace(/^https?:\\/\\//, '')
@@ -4785,7 +4850,7 @@ function renderStatusSnapshot({ meta, metaError, probeResults, checkedAt }) {
       label: 'Converter',
       state: bc.ok ? (bc.usedFallback ? 'warn' : 'ok') : 'error',
       ok: bc.ok,
-      reason: bc.ok ? (bc.usedFallback ? tr('fallbackLabel') : '') : 'Unavailable',
+      reason: bc.ok ? (bc.usedFallback ? tr('fallbackLabel') : '') : tr('unavailableLabel'),
     };
   } else {
     converterTile = {
@@ -4843,6 +4908,7 @@ async function checkStatus() {
   }
   if (checkRunning) return;
   checkRunning = true;
+  const epoch = sizeEpoch;
   const recheckBtn = document.getElementById('recheck');
   recheckBtn.disabled = true;
   recheckBtn.onclick = checkStatus;
@@ -4923,22 +4989,22 @@ async function checkStatus() {
           if (!body.trim().split(/\\r?\\n/).every((l) => /^(vless|vmess|trojan|ss):\\/\\//.test(l))) {
             throw Error('Invalid raw node URI');
           }
-          setSizeCell('raw', measureBytes(body));
+          if (epoch === sizeEpoch) setSizeCell('raw', measureBytes(body));
         }
         if (path === 'base64') {
           if (!/^(vless|vmess|trojan|ss):\\/\\//.test(atob(body.trim()))) {
             throw Error('Invalid Base64');
           }
-          setSizeCell('base64', measureBytes(body));
+          if (epoch === sizeEpoch) setSizeCell('base64', measureBytes(body));
         }
         if (path === 'sing-box') {
           const data = JSON.parse(body);
           if (!Array.isArray(data.outbounds)) throw Error('Invalid outbounds');
-          setSizeCell('sing-box', measureBytes(body));
+          if (epoch === sizeEpoch) setSizeCell('sing-box', measureBytes(body));
         }
         if (path === 'clash') {
           if (!/^proxies:/m.test(body)) throw Error('Invalid Clash YAML');
-          setSizeCell('clash', measureBytes(body));
+          if (epoch === sizeEpoch) setSizeCell('clash', measureBytes(body));
         }
         if (path === 'auto-qr.svg' && !body.includes('<svg')) {
           throw Error('Invalid SVG');
@@ -4957,6 +5023,11 @@ async function checkStatus() {
       }
     })
   );
+  if (epoch !== sizeEpoch) {
+    checkRunning = false;
+    recheckBtn.disabled = false;
+    return;
+  }
   if (probeResults.slice(0, 4).every((r) => r.ok)) {
     sizesLoaded = true;
   }
@@ -5062,6 +5133,23 @@ function unauthorizedResponse() {
     headers: {
       'Content-Type': 'text/html; charset=utf-8',
       'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    },
+  });
+}
+
+/**
+ * Return an HTML panel response with anti-referrer & nosniff security headers
+ * so external links never leak the secret `/{KEY}/` URL via `Referer`.
+ */
+function htmlResponse(html, status = 200) {
+  return new Response(html, {
+    status,
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Referrer-Policy': 'no-referrer',
+      'X-Content-Type-Options': 'nosniff',
     },
   });
 }
@@ -5294,16 +5382,21 @@ function checkTokenAuth(pathname, key) {
     };
   }
 
-  const prefix = `/${key}`;
-  if (decoded === prefix) {
-    return { ok: true, subPath: '', needsSlashRedirect: true, basePath: `${prefix}/` };
+  const candidate = decoded.slice(1, 1 + key.length);
+  const nextChar = decoded[1 + key.length];
+  if (candidate.length !== key.length || !timingSafeEqualStr(candidate, key)) {
+    return { ok: false };
   }
-  if (decoded.startsWith(`${prefix}/`)) {
+  const encodedBase = `/${key.split('/').map(encodeURIComponent).join('/')}/`;
+  if (nextChar === undefined) {
+    return { ok: true, subPath: '', needsSlashRedirect: true, basePath: encodedBase };
+  }
+  if (nextChar === '/') {
     return {
       ok: true,
-      subPath: decoded.slice(prefix.length + 1),
+      subPath: decoded.slice(key.length + 2),
       needsSlashRedirect: false,
-      basePath: `${prefix}/`,
+      basePath: encodedBase,
     };
   }
   return { ok: false };
@@ -5477,13 +5570,7 @@ function createWorkerHandler({ fetchImpl = fetch } = {}) {
         missingPreferredIpUrl: true,
         subsUnlocked: false,
       });
-      return new Response(html, {
-        status: 503,
-        headers: {
-          'Content-Type': 'text/html; charset=utf-8',
-          'Cache-Control': 'no-store',
-        },
-      });
+      return htmlResponse(html, 503);
     }
 
     // Internal callback endpoint used ONLY by subconverter backend with daily rotating HMAC token
@@ -5600,13 +5687,7 @@ function createWorkerHandler({ fetchImpl = fetch } = {}) {
         missingPreferredIpUrl: readiness.missingPreferredIpUrl,
         subsUnlocked: readiness.subsUnlocked,
       });
-      return new Response(html, {
-        status: 200,
-        headers: {
-          'Content-Type': 'text/html; charset=utf-8',
-          'Cache-Control': 'no-store',
-        },
-      });
+      return htmlResponse(html, 200);
     }
 
     // KV Config GET / POST API
@@ -5759,6 +5840,7 @@ function createWorkerHandler({ fetchImpl = fetch } = {}) {
       } catch (err) {
         const msg = err?.message || '生成订阅失败';
         const isValidation =
+          !msg.startsWith('调用订阅转换后端全部失败') &&
           /未配置|仅接受|不是合法|仅允许|仅支持|不是有效的|未解析到|不包含目标格式支持/.test(
             msg
           );

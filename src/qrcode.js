@@ -106,7 +106,7 @@ function chooseVersion(byteLen) {
     const capacityBytes = Math.floor((totalData * 8 - 4 - countBits) / 8);
     if (byteLen <= capacityBytes) return v;
   }
-  throw new Error('QR 内容过长（超过 520 字节），请缩短 URL 或减少覆写参数');
+  throw new Error('QR 内容过长（超过 520 字节），请缩短域名或 KEY 长度');
 }
 
 function buildDataCodewords(bytes, version) {
