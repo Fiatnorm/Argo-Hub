@@ -1,4 +1,4 @@
-# Argo-Hub v2026.12.22.01
+# Argo-Hub · AGH v2026.12.22.01
 
 Argo-Hub（简称 **AGH**）是运行在 Cloudflare Workers 或 Cloudflare Pages 上的优选节点订阅中心。它为 [Argo-Xray (AGX)](https://github.com/Fiatnorm/Argo-Xray) 与 [Argo-Singbox (AGS)](https://github.com/Fiatnorm/Argo-Singbox) 的原始节点动态替换优选地址与自定义 Host，并提供简洁的网页端管理面板与多格式订阅。
 

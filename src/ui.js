@@ -188,10 +188,10 @@ ${effectiveStartupLocked ? '' : `<base href="${safeBasePath}">`}
 <link rel="apple-touch-icon" href="${lightIconHref}">
 <script>try{const bt=window.matchMedia('(prefers-color-scheme: dark)'),l=${safeJsonForScript(lightIconHref)},d=${safeJsonForScript(darkIconHref)},uf=()=>{const h=bt.matches?d:l;const f=document.getElementById('dynamic-favicon');const s=document.getElementById('dynamic-shortcut-icon');if(f)f.href=h;if(s)s.href=h};uf();if(bt.addEventListener)bt.addEventListener('change',uf);else if(bt.addListener)bt.addListener(uf)}catch{}try{const theme=localStorage.getItem('agh-theme');if(theme==='dark'||theme==='light')document.documentElement.dataset.theme=theme;else if(window.matchMedia('(prefers-color-scheme:dark)').matches)document.documentElement.dataset.theme='dark'}catch{}</script>
 <style>
-:root{color-scheme:light;font-family:"Roboto Flex",Roboto,"Noto Sans SC","PingFang SC","Microsoft YaHei",sans-serif;--surface:#fef7ff;--low:#f7f2fa;--mid:#f3edf7;--high:#ece6f0;--highest:#e6e0e9;--ink:#1d1b20;--muted:#49454f;--outline:#cac4d0;--primary:#6750a4;--on-primary:#fff;--container:#eaddff;--on-container:#21005d;--success:#b6f2cc;--on-success:#002111;--success-accent:#286a48;--error:#f9dedc;--on-error:#410e0b;--error-accent:#b3261e;--warn:#ffdf90;--on-warn:#241a00;--warn-accent:#715c00;--info:#dbe9ff;--on-info:#0b3b75}
+:root{color-scheme:light;font-family:"Roboto Flex",Roboto,"Segoe UI","PingFang SC","Noto Sans SC","Microsoft YaHei",sans-serif;--surface:#fef7ff;--low:#f7f2fa;--mid:#f3edf7;--high:#ece6f0;--highest:#e6e0e9;--ink:#1d1b20;--muted:#49454f;--outline:#cac4d0;--primary:#6750a4;--on-primary:#fff;--container:#eaddff;--on-container:#21005d;--success:#b6f2cc;--on-success:#002111;--success-accent:#286a48;--error:#f9dedc;--on-error:#410e0b;--error-accent:#b3261e;--warn:#ffdf90;--on-warn:#241a00;--warn-accent:#715c00;--info:#dbe9ff;--on-info:#0b3b75}
 :root[data-theme="dark"]{color-scheme:dark;--surface:#121218;--low:#191920;--mid:#202029;--high:#292832;--highest:#34323f;--ink:#e7e1ec;--muted:#c9c3d0;--outline:#494652;--primary:#cbc2ff;--on-primary:#332662;--container:#4c3f78;--on-container:#e7deff;--success:#143c2c;--on-success:#d6f6e4;--success-accent:#a9efca;--error:#5f1717;--on-error:#ffdad6;--error-accent:#ffb4ab;--warn:#4d4112;--on-warn:#ffe38a;--warn-accent:#f4d06f;--info:#1b385f;--on-info:#bdd9ff}
 *{box-sizing:border-box}
-html{min-width:320px;background:var(--surface)}
+html{min-width:320px;background:var(--surface);-webkit-text-size-adjust:100%;text-size-adjust:100%}
 body{margin:0;min-width:320px;min-height:100dvh;overflow-x:hidden;overflow-y:auto;background:var(--surface);color:var(--ink);font-size:15px;line-height:1.5;text-rendering:optimizeLegibility}
 a{color:inherit;text-decoration:none}
 button,input{font:inherit}
@@ -259,7 +259,7 @@ p{margin:0}
 .theme-toggle{width:44px;height:44px;padding:0;display:grid;place-items:center;border:0;border-radius:50%;background:var(--highest);color:var(--ink);transition:background-color .16s ease,color .16s ease,transform .16s ease}
 .theme-toggle:hover{background:var(--container);color:var(--on-container);transform:translateY(-1px)}
 .theme-toggle:active{transform:scale(.96)}
-.lang-toggle{font-size:12px;font-weight:760;letter-spacing:.02em}
+.lang-toggle{font-size:12px;font-weight:760;line-height:1;letter-spacing:.02em}
 .theme-toggle .sun{display:none}
 :root[data-theme="dark"] .theme-toggle .sun{display:block}
 :root[data-theme="dark"] .theme-toggle .moon{display:none}
@@ -528,7 +528,7 @@ noscript{display:block;color:var(--error-accent)}
     <header class="page-header">
       <div>
         <p class="eyebrow">AGH</p>
-        <h1>AGH Subscription</h1>
+        <h1>Subscription</h1>
       </div>
       <span class="chip">VLESS · VMess · Trojan · XHTTP · SS</span>
     </header>

@@ -1435,7 +1435,9 @@ describe('Worker integration tests (AGH / Argo-Hub)', () => {
     assert.ok(html.includes('<meta name="referrer" content="no-referrer">'));
     assert.ok(html.includes('<base href="/s3cr3t-t0k3n/">'));
     assert.ok(html.includes('<title>AGH Subscription</title>'));
-    assert.ok(html.includes('<h1>AGH Subscription</h1>'));
+    assert.ok(html.includes('<h1>Subscription</h1>'));
+    assert.ok(html.includes('text-size-adjust:100%'));
+    assert.ok(html.includes('"Segoe UI","PingFang SC"'));
     assert.ok(html.includes('id="brand-link" aria-label="AGH home" href="./"'));
     assert.ok(html.includes('location.reload()'));
     assert.ok(html.includes('id="config-form"'));

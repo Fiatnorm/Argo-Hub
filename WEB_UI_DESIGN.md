@@ -15,7 +15,7 @@
 | 区域 | 中文模式 (`zh`) | 英文模式 (`en`) |
 | --- | --- | --- |
 | 导航栏 (`Status` / `Config` / `Subs` / `AGX` / `AGS` / `GitHub` / `License`) | 英文 | 英文 |
-| 浏览器标题栏与页面大标题 (`Status` / `Config` / `AGH Subscription`)、弹窗标题 (`QR`) | 英文 | 英文 |
+| 浏览器标题栏 (`AGH Subscription`)、页面大标题 (`Status` / `Config` / `Subscription`) 与弹窗标题 (`QR`) | 英文 | 英文 |
 | 眉标 (`AGH`) 与订阅表头 (`File` / `Format` / `Size` / `QR` / `Copy` / `Open` / `Download`) | 英文 | 英文 |
 | **全局所有按钮**（`Open Cloudflare ↗`、`Go to Config`、`Check again`、`Save`、`Reset`、`QR`、`Copy`、`Open`、`Download`） | **英文** | **英文** |
 | 状态徽标、检查项副标题、引导步骤、表单标签、提示文案与 Toast 反馈 | 中文（如 `运行正常` / `检查中` / `检查异常` / `已配置` / `未配置` / `锁定` / `已解锁` / `不可用` / `必填` / `选填` / `已保存`） | 英文（如 `Healthy` / `Checking` / `Issues` / `Configured` / `Missing` / `Locked` / `Unlocked` / `Unavailable` / `Required` / `Optional` / `Saved`） |
@@ -42,7 +42,7 @@
 - **顶栏（桌面 `72px` / 手机 `56px`）**：左侧为 AGH 图标（桌面 `44×44` / 手机 `34×34`）与品牌名，随主题切换浅/深 PNG 图标（标签页 favicon 跟随浏览器 `prefers-color-scheme`），点击会清除 hash 并整页刷新回归默认页（解锁回归 `Subs`，待配置回归 `Status`，启动锁定态禁用）；右侧为语言切换与主题切换两个 `44×44` 圆形按钮（默认 `--highest` 底色，悬停切至 `--container`）。
 - **侧栏（`88px`）**：依次为 `Status`、`Config`、`Subs`（`64×64` 圆角 `22px`），底部外链 `AGX`、`AGS`、`GitHub`（项目仓库）、`License`（GPLv3 开源协议）。缺少 `KEY` 或 `KV` 时 `Config` 与 `Subs` 灰显禁用；缺少必填源时 `Subs` 灰显禁用。
 - **主区域**：居中显示，最大宽度 `1160px`。完整刷新页面时自动清理 hash 并回归默认页。
-- **字号基准**：正文 `15px`、页面标题 `clamp(34px, 4.4vw, 52px)`、眉标 `12px`（大写）、表头 `13px`、文件名 `15.5px`、格式/大小 `13.5px`、操作按钮 `12px`（`760` 字重）、表单标签 `14px`、输入框 `14.5px`、角标 `11.5px`、检查卡 `14.5px`、概览数字 `19px`（紧凑文本 `.compact` 为 `13px`）、Toast `14px`。
+- **字号基准与字体统一**：字体栈固定为 `"Roboto Flex", Roboto, "Segoe UI", "PingFang SC", "Noto Sans SC", "Microsoft YaHei", sans-serif`，`html` 启用 `text-size-adjust: 100%`，避免切换 `zh` / `en` 时拉丁字符与中文字符的回退字体或缩放不一致；正文 `15px`、页面标题 `clamp(34px, 4.4vw, 52px)`、眉标 `12px`（大写）、表头 `13px`、文件名 `15.5px`、格式/大小 `13.5px`、操作按钮 `12px`（`760` 字重）、表单标签 `14px`、输入框 `14.5px`、角标 `11.5px`、检查卡 `14.5px`、概览数字 `19px`（紧凑文本 `.compact` 为 `13px`）、Toast `14px`。
 
 ## 页面规范
 
@@ -79,7 +79,7 @@
 
 ### 3. Subs（订阅中心）
 
-- **纯表格布局**：页面标题统一为 `AGH` / `AGH Subscription`，不设顶部自适应横幅与横幅二维码。
+- **纯表格布局**：页面标题统一为 `AGH` / `Subscription`，不设顶部自适应横幅与横幅二维码。
 - **7 列比例布局**（参考 R2Gate）：`repeat(3, minmax(0, 1fr)) 80px 84px 84px 112px`，列间距 `12px`；列名固定英文：`File` | `Format` | `Size` | `QR` | `Copy` | `Open` | `Download`。
 - 表头高 `44px`、数据行高 `64px`、圆角 `24px`、左右内边距 `20px`；`File` 组合宽 `128px`（图标槽 `34px`、间距 `10px`），桌面端表头 `File` 左移 `14px` 与文件名对齐。
 - `Size` 列：`< 1000B` 显示 `B`，`>= 1000B` 显示保留两位小数的 `KB`；`auto` 行固定 `By client`。在 `Status` 检查或进入 `Subs` 时异步测量，保存/重置配置后自动清状态重新测量。
@@ -109,7 +109,7 @@
 
 ## 验证清单
 
-- 浏览器标题栏与 `Subs` 页面大标题统一为 `AGH Subscription`；点击左上角 AGH 图标会清除 hash 并整页刷新回归默认页。
+- 浏览器标题栏为 `AGH Subscription`，`Subs` 页面大标题为 `Subscription`（眉标 `AGH`）；点击左上角 AGH 图标会清除 hash 并整页刷新回归默认页。
 - 双语切换后：导航、表头、按钮始终英文；提示文案、标签与状态副标题严格跟随中英文，且已解锁 `Status` 页即时重绘不重发探测请求。
 - 启动锁定页与待配置页检查项均为 1 行 4 项，解锁页为 2 行 8 项且概览卡片为 2×3（`KEY · KV`、`∑ {n}` 与代码一致）。
 - Config 页无代码变量名、无开发者术语、无检测按钮，保存不触发后端探测。
