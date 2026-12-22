@@ -2,7 +2,7 @@
 
 ## 项目与边界
 
-- 项目正式名称为 **Argo-Hub**，简称 **AGH**。面向 Cloudflare Workers 与 Cloudflare Pages，为 Argo-Xray (AGX) 与 Argo-Singbox (AGS) 提供优选节点订阅生成与管理面板。
+- 项目正式名称为 **Argo-Hub**，简称 **AGH**，当前版本 **v2026.12.22.01**（版本号统一采用日期格式 `vYYYY.MM.DD.NN`，同日发布按 `01`、`02` 递增；`package.json` 记为 `YYYY.MM.DD.NN`）。面向 Cloudflare Workers 与 Cloudflare Pages，为 Argo-Xray (AGX) 与 Argo-Singbox (AGS) 提供优选节点订阅生成与管理面板。
 - 运行入口：`src/index.js`（Workers）与 `functions/[[path]].js`（Pages Catch-all Adapter）。单文件构建产物为 `dist/_worker.js`，由零依赖脚本 `build.mjs` 生成。
 - 源码模块：`src/assets.js`、`src/config.js`、`src/ip-parser.js`、`src/allocator.js`、`src/protocols.js`、`src/subconverter.js`、`src/qrcode.js`、`src/ui.js`、`src/index.js`。
   - 新增源码模块时必须同步加入 `build.mjs` 的 `MODULES` 列表。
@@ -26,13 +26,16 @@
 - `fetchRemoteText` 在单 Worker Isolate 内维护短 TTL（默认 `20s`，上限 `32` 条）内存缓存与 `in-flight` 请求合并（按 `fetchImpl` 实例隔离，错误不缓存，`remoteCacheEpoch` 防止保存/重置后旧请求回写脏缓存）。
 - **不进行非 TLS 端口过滤**。优选地址解析支持 TXT、`*` 通配符域名、CloudflareST 中英文 CSV 及 UTF-8/GBK 自动解码；允许任意有效 TCP 端口（`1–65535`，省略时默认 `443`），支持 IPv4、严格校验后的 IPv6（URI 中自动加方括号、VMess JSON `add` 保持裸地址）与域名，自动忽略注释与 `#` 备注并去重。
 - 保留 5 种协议的无损字段替换：`vless+ws`、`vless+xhttp`、`trojan+ws`、`vmess+ws`、`ss+ws`（`v2ray-plugin` 中同时更新 `host` 与 `servername`）。
-- 保留 `M >= N` / `M < N` 优选均分规则（分配前先经 Fisher-Yates 随机打乱优选 IP 列表，再按原节点顺序分组与 `-01` / `-02` 递增编号），以及基于 Fisher-Yates 的均匀随机自定义 Host/SNI 分配池（任意两域名计数差 ≤ 1）。
+- 保留 `M >= N` / `M < N` 优选均分规则（严格**按优选 IP 列表顺序**分配，与 `edgetunnel` 保持一致；按原节点顺序分组与 `-01` / `-02` 递增编号），以及基于 Fisher-Yates 的均匀随机自定义 Host/SNI 分配池（任意两域名计数差 ≤ 1）。
 - `SUB_CONVERTER_BACKEND` 须经 `/version` 探测可用性；留空时并行探测 `https://api.v1.mk` 与 `https://url.v1.mk` 并选延迟更低者；自定义后端失败时自动回退兜底；`/api/meta`、`/api/check-backend` 与 `Status` 须展示实际生效后端与兜底状态。
 - 转换请求默认启用 `udp=true`、`expand=true`、`redact=1`：
   - **Clash**：拦截 HTTP 200 HTML/无效 YAML，去除可选 BOM，仅将行首 `mode: Rule` 规范化为 `mode: rule`（兼容 CRLF），缺失 `dns:` 段时注入基础 DNS 配置。
   - **Sing-Box**：`/sing-box` 回调自动排除不支持的 `vless+xhttp`（纯 xhttp 源返回 `HTTP 400`）；策略组不兼容时自动从当前规则模板回退至 `ACL4SSR_Online_Mini.ini` 重试；热补丁迁移旧版 `geoip`/`geosite`/TUN/DNS 至 1.12+ 规范，DNS IP 替换（`1.1.1.1`/`1.0.0.1` → `8.8.8.8`/`8.8.4.4`）仅限 `dns.servers` 内。
 - 转换后端全部失败（`调用订阅转换后端全部失败`）时订阅路由必须返回 `HTTP 502`，不得误判为 `400` 参数校验错误。
 - `/auto` 须内置 Subconverter 防回环检测（`User-Agent` 及 `subconverter-*` 请求头），避免递归转换。
+- 顶栏品牌图标点击时清除 hash 并整页刷新回归默认页（已解锁回归 `Subs`，待配置回归 `Status`；启动锁定态禁用）。
+- 浏览器标题栏与 `Subs` 页面大标题统一为 **`AGH Subscription`**（`eyebrow` 统一为 `AGH`）。
+- 视觉配色、字号层级、顶栏/侧栏尺寸、操作按钮比例（`80px / 84px / 84px / 112px`、`12px` 字号与悬停阴影）参考 **R2Gate**；平板与移动端操作按钮为正圆形纯图标（`44×44` / `40×40` / `<= 350px` 为 `36×36`，显式声明 `min-height`、`aspect-ratio: 1` 与 `border-radius: 50%`）。
 - Subs 界面表头与四列操作按钮固定英文：`QR` | `Copy` | `Open` | `Download`。订阅响应默认返回 `Content-Disposition: inline`（浏览器导航请求 `clash` / `sing-box` 时使用 `text/plain; charset=utf-8` 避免误下载）；`?download=1` 返回 `Content-Disposition: attachment`。
 
 ## 品牌、静态资源与 UI
@@ -57,5 +60,5 @@ npm run build
 git diff --check
 ```
 
-- 确认 `tests/run-tests.mjs` 覆盖：启动锁定（缺 `KEY`/`KV`）、待配置锁定（缺节点源/优选地址）、多段 `KEY` 鉴权与 `Referrer-Policy: no-referrer`、Nginx 伪装回退、KV 读写/重置与未绑定保护及空可选字段 `env` 回退、`RAW_NODE_URL` 免 `/raw` 校验与非 raw 报错、TXT/CSV/通配符/GBK/严格 IPv6 与流式 5MB 体积上限、短 TTL 内存缓存 / in-flight 合并 / 错误不缓存 / 失效刷新、任意有效端口保留、5 种协议无损替换与多行 Base64/非法 VMess 校验、分配与均衡 Host 池、脱敏与还原（含规则缓存与 `$&`/`$$` 字面量）、Clash/Sing-Box 热补丁与 `vless+xhttp` 过滤及规则模板回退、转换后端探测/兜底与 `502` 错误分类、`/auto` 防回环、内联/下载响应头与文件名引号转义、亮暗 PNG 图标路由及 UI 关键约束。
+- 确认 `tests/run-tests.mjs` 覆盖：启动锁定（缺 `KEY`/`KV`）、待配置锁定（缺节点源/优选地址）、多段 `KEY` 鉴权与 `Referrer-Policy: no-referrer`、Nginx 伪装回退、KV 读写/重置与未绑定保护及空可选字段 `env` 回退、`RAW_NODE_URL` 免 `/raw` 校验与非 raw 报错、TXT/CSV/通配符/GBK/严格 IPv6 与流式 5MB 体积上限、短 TTL 内存缓存 / in-flight 合并 / 错误不缓存 / 失效刷新、任意有效端口保留、5 种协议无损替换与多行 Base64/非法 VMess 校验、按优选列表顺序分配与均衡 Host 池、脱敏与还原（含规则缓存与 `$&`/`$$` 字面量）、Clash/Sing-Box 热补丁与 `vless+xhttp` 过滤及规则模板回退、转换后端探测/兜底与 `502` 错误分类、`/auto` 防回环、内联/下载响应头与文件名引号转义、亮暗 PNG 图标路由、品牌图标刷新回归默认页、`AGH Subscription` 统一标题、R2Gate 风格按钮与移动端正圆形图标按钮约束。
 - 单元测试与本地构建通过后，若未在真实 Cloudflare Workers / Pages + KV 环境部署验证，不得宣称线上端到端已验证。

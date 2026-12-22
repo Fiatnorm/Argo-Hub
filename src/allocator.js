@@ -41,14 +41,13 @@ export function formatSequence(seq) {
  * Allocate preferred IPs to raw nodes according to specification 3.1:
  *
  * Let M = preferredIPs.length, N = rawNodes.length.
- * Preferred IPs are shuffled uniformly via Fisher-Yates before assignment so
- * protocols/nodes receive a randomized even share instead of sequential slices.
+ * Preferred IPs are assigned strictly in list order (matching edgetunnel).
  * - M >= N:
  *   1. Each node gets floor(M / N) preferred IPs.
  *   2. Remaining M % N preferred IPs are assigned to M % N distinct randomly chosen nodes.
  *   3. Each generated node is named `${originalName}-${pad2(seq)}` starting from `01`.
  * - M < N:
- *   1. Randomly pick M distinct nodes; each gets 1 shuffled preferred IP and is named `${originalName}-01`.
+ *   1. Randomly pick M distinct nodes; each gets 1 preferred IP in list order and is named `${originalName}-01`.
  *   2. Remaining N - M nodes keep their ORIGINAL address/port AND ORIGINAL name (no suffix).
  * - Output ordering:
  *   Ordered by original node index (0..N-1), with each node's variants strictly ascending -01, -02, -03...
@@ -71,7 +70,6 @@ export function allocatePreferredIPs(rawNodes, preferredIPs, rng = Math.random) 
     }));
   }
 
-  const shuffledIPs = fisherYatesShuffle(preferredIPs, rng);
   const plan = [];
 
   if (M >= N) {
@@ -86,7 +84,7 @@ export function allocatePreferredIPs(rawNodes, preferredIPs, rng = Math.random) 
       for (let seq = 1; seq <= count; seq++) {
         plan.push({
           node,
-          target: shuffledIPs[ipCursor++],
+          target: preferredIPs[ipCursor++],
           remark: `${node.remark}-${formatSequence(seq)}`,
           usedPreferred: true,
         });
@@ -101,7 +99,7 @@ export function allocatePreferredIPs(rawNodes, preferredIPs, rng = Math.random) 
       if (selectedSet.has(i)) {
         plan.push({
           node,
-          target: shuffledIPs[ipCursor++],
+          target: preferredIPs[ipCursor++],
           remark: `${node.remark}-01`,
           usedPreferred: true,
         });

@@ -374,16 +374,15 @@ describe('Allocation, naming, sorting & balanced SNI pool', () => {
       lastIdx = rank[p.node.remark];
     }
 
-    // All preferred IPs used exactly once, and shuffled rather than sequential
+    // All preferred IPs used exactly once, strictly in preferred list order (edgetunnel style)
     const inputHosts = ips.map((ip) => ip.host);
     const assignedHosts = plan.map((p) => p.target.host);
-    assert.deepEqual([...assignedHosts].sort(), [...inputHosts].sort());
-    assert.notDeepEqual(assignedHosts, inputHosts);
+    assert.deepEqual(assignedHosts, inputHosts);
     // Input array must not be mutated
     assert.deepEqual(ips.map((ip) => ip.host), inputHosts);
   });
 
-  it('M < N: random M distinct nodes get shuffled IP + -01, remaining N-M keep original address & name', () => {
+  it('M < N: random M distinct nodes get preferred IPs in list order + -01, remaining N-M keep original address & name', () => {
     const nodes = makeNodes(['N1', 'N2', 'N3', 'N4', 'N5']);
     const ips = makeIps(4);
     const plan = allocatePreferredIPs(nodes, ips, createRng(99));
@@ -393,10 +392,6 @@ describe('Allocation, naming, sorting & balanced SNI pool', () => {
     assert.equal(used.length, 4);
     assert.equal(plan.filter((p) => !p.usedPreferred).length, 1);
     assert.deepEqual(
-      used.map((p) => p.target.host).sort(),
-      ips.map((ip) => ip.host).sort()
-    );
-    assert.notDeepEqual(
       used.map((p) => p.target.host),
       ips.map((ip) => ip.host)
     );
@@ -937,7 +932,7 @@ describe('Worker integration tests (AGH / Argo-Hub)', () => {
     assert.equal(resBoth.status, 503);
     assert.ok((resBoth.headers.get('Content-Type') || '').includes('text/html'));
     const htmlBoth = await resBoth.text();
-    assert.ok(htmlBoth.includes('AGH 订阅中心'));
+    assert.ok(htmlBoth.includes('<title>AGH Subscription</title>'));
     assert.ok(htmlBoth.includes('"startupLocked":true'));
     assert.ok(htmlBoth.includes('"missingKey":true'));
     assert.ok(htmlBoth.includes('"missingKv":true'));
@@ -1439,7 +1434,10 @@ describe('Worker integration tests (AGH / Argo-Hub)', () => {
     const html = await htmlRes.text();
     assert.ok(html.includes('<meta name="referrer" content="no-referrer">'));
     assert.ok(html.includes('<base href="/s3cr3t-t0k3n/">'));
-    assert.ok(html.includes('AGH 订阅中心'));
+    assert.ok(html.includes('<title>AGH Subscription</title>'));
+    assert.ok(html.includes('<h1>AGH Subscription</h1>'));
+    assert.ok(html.includes('id="brand-link" aria-label="AGH home" href="./"'));
+    assert.ok(html.includes('location.reload()'));
     assert.ok(html.includes('id="config-form"'));
     assert.ok(html.includes('href="logo-light.png"'));
     assert.ok(html.includes('href="logo-dark.png"'));
@@ -1503,7 +1501,12 @@ describe('Worker integration tests (AGH / Argo-Hub)', () => {
     assert.ok(html.includes("totalLabel: '∑ {n}'"));
     assert.ok(html.includes("outProtoStr + ' · ' + tr('totalLabel').replace('{n}', String(meta.outputNodeCount))"));
     assert.ok(!html.includes('.meta-tile .meta-sum'));
-    assert.ok(html.includes('repeat(4,112px)'));
+    assert.ok(html.includes('80px 84px 84px 112px'));
+    assert.ok(html.includes('min-height:40px;aspect-ratio:1;padding:0;gap:0;border-radius:50%'));
+    assert.ok(html.includes('min-height:44px;aspect-ratio:1;padding:0;gap:0;border-radius:50%'));
+    assert.ok(!html.includes('unlockedLabel'));
+    assert.ok(!html.includes('AGH 订阅中心'));
+    assert.ok(!html.includes('ARGO-HUB'));
     assert.ok(html.includes('VLESS · VMess · Trojan · XHTTP · SS'));
     assert.ok(html.includes("type === 'reload'"));
     assert.ok(html.includes('fetchWithTimeout'));

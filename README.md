@@ -1,6 +1,8 @@
-# Argo-Hub · AGH
+# Argo-Hub v2026.12.22.01
 
 Argo-Hub（简称 **AGH**）是运行在 Cloudflare Workers 或 Cloudflare Pages 上的优选节点订阅中心。它为 [Argo-Xray (AGX)](https://github.com/Fiatnorm/Argo-Xray) 与 [Argo-Singbox (AGS)](https://github.com/Fiatnorm/Argo-Singbox) 的原始节点动态替换优选地址与自定义 Host，并提供简洁的网页端管理面板与多格式订阅。
+
+> 版本号采用日期格式 `vYYYY.MM.DD.NN`（同日发布按 `01`、`02` 递增）。
 
 ## 支持范围
 
@@ -8,7 +10,7 @@ Argo-Hub（简称 **AGH**）是运行在 Cloudflare Workers 或 Cloudflare Pages
 - **协议**：VLESS WS、VLESS XHTTP、VMess WS、Trojan WS、Shadowsocks WS（v2ray-plugin）。
 - **优选源**：纯文本 IP/域名列表、CloudflareST 中英文 CSV、通配符 `*` 域名、IPv4 / IPv6 及任意有效端口（`1–65535`，省略默认 `443`），自动识别 UTF-8 与 GBK 编码。
 - **订阅**：`raw`、`base64`、`clash`、`sing-box` 及按客户端自动识别的 `auto`。
-- **管理**：可视化配置持久化（Cloudflare KV）、运行状态检查、二维码弹窗、浅暗双主题与中英文切换。
+- **管理**：可视化配置持久化（Cloudflare KV）、运行状态检查、二维码弹窗、浅暗双主题、中英文切换、点击图标刷新回归默认页与移动端正圆形操作按钮。
 
 ## 快速部署
 
@@ -68,7 +70,7 @@ Argo-Hub（简称 **AGH**）是运行在 Cloudflare Workers 或 Cloudflare Pages
 - **自适应订阅**：`auto` 会根据客户端自动返回 Clash、Sing-Box 或 Base64 订阅。
 - **隐私保护**：调用第三方转换后端生成 Clash / Sing-Box 订阅时，仅传递临时回调令牌与脱敏占位节点（隐藏访问密钥、UUID/密码、路径与域名），返回后再于本地无损还原。
 - **协议说明**：Sing-Box 与转换后端暂不支持 `VLESS+XHTTP`，生成 `sing-box` 订阅时会自动跳过该协议；`VLESS+XHTTP` 仍完整保留在 `raw`、`base64` 与 `clash` 中。
-- **优选分配**：优选 IP 会先随机打乱再均匀分配给各协议节点（不重复使用同一 IP）；当优选地址数不少于原始节点数时，所有节点均分配优选地址并按 `-01`、`-02` 递增编号；少于原始节点数时，未选中的节点保留原地址与原名称。
+- **优选分配**：严格按优选 IP 列表顺序均分给各协议节点（与 `edgetunnel` 保持一致）；当优选地址数不少于原始节点数时，所有节点均分配优选地址并按 `-01`、`-02` 递增编号；少于原始节点数时，随机选中的节点分配优选地址并命名为 `-01`，其余节点保留原地址与原名称。
 
 ## 项目结构
 
