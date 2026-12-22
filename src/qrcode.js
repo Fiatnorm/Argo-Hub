@@ -435,10 +435,20 @@ export function generateQRMatrix(text) {
   return bestMat;
 }
 
+const QR_SVG_CACHE = new Map();
+const QR_SVG_CACHE_MAX = 32;
+
 /**
  * Render a QR code SVG string with quiet zone margin.
+ * Caches recent identical renders (bounded LRU-style eviction) for instant reuse.
  */
 export function generateQRSvg(text, { margin = 2, dark = '#1c1b1d', light = '#ffffff' } = {}) {
+  const key = `${margin}|${dark}|${light}|${text}`;
+  const cached = QR_SVG_CACHE.get(key);
+  if (cached) {
+    return cached;
+  }
+
   const mat = generateQRMatrix(text);
   const size = mat.length;
   const total = size + margin * 2;
@@ -457,5 +467,11 @@ export function generateQRSvg(text, { margin = 2, dark = '#1c1b1d', light = '#ff
     }
   }
 
-  return `<?xml version="1.0" encoding="UTF-8"?><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${total} ${total}" shape-rendering="crispEdges"><rect width="${total}" height="${total}" fill="${light}"/><path d="${parts.join('')}" fill="${dark}"/></svg>`;
+  const svg = `<?xml version="1.0" encoding="UTF-8"?><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${total} ${total}" shape-rendering="crispEdges"><rect width="${total}" height="${total}" fill="${light}"/><path d="${parts.join('')}" fill="${dark}"/></svg>`;
+  if (QR_SVG_CACHE.size >= QR_SVG_CACHE_MAX) {
+    const oldest = QR_SVG_CACHE.keys().next().value;
+    if (oldest !== undefined) QR_SVG_CACHE.delete(oldest);
+  }
+  QR_SVG_CACHE.set(key, svg);
+  return svg;
 }

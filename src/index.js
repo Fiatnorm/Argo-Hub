@@ -587,7 +587,7 @@ export function createWorkerHandler({ fetchImpl = fetch } = {}) {
           status: 200,
           headers: {
             'Content-Type': 'image/svg+xml; charset=utf-8',
-            'Cache-Control': 'no-store',
+            'Cache-Control': 'private, max-age=3600',
           },
         });
       } catch (err) {
@@ -597,6 +597,14 @@ export function createWorkerHandler({ fetchImpl = fetch } = {}) {
 
     // Subscription Center HTML UI
     if (subPath === '' || subPath === 'index.html') {
+      const qrSvgs = {};
+      if (readiness.subsUnlocked) {
+        for (const r of ['raw', 'auto', 'base64', 'clash', 'sing-box']) {
+          try {
+            qrSvgs[r] = generateQRSvg(`${url.origin}${auth.basePath}${r}`, { margin: 4 });
+          } catch {}
+        }
+      }
       const html = renderSubscriptionPanel({
         basePath: auth.basePath,
         config,
@@ -606,6 +614,7 @@ export function createWorkerHandler({ fetchImpl = fetch } = {}) {
         missingRawNodeUrl: readiness.missingRawNodeUrl,
         missingPreferredIpUrl: readiness.missingPreferredIpUrl,
         subsUnlocked: readiness.subsUnlocked,
+        qrSvgs,
       });
       return htmlResponse(html, 200);
     }

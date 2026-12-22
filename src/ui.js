@@ -79,6 +79,7 @@ function escapeHtml(str) {
  *   missingRawNodeUrl?: boolean,
  *   missingPreferredIpUrl?: boolean,
  *   subsUnlocked?: boolean,
+ *   qrSvgs?: Record<string, string>,
  * }} [options]
  */
 export function renderSubscriptionPanel({
@@ -90,6 +91,7 @@ export function renderSubscriptionPanel({
   missingRawNodeUrl = false,
   missingPreferredIpUrl = false,
   subsUnlocked = undefined,
+  qrSvgs = {},
 } = {}) {
   const safeBasePath = escapeHtml(basePath.endsWith('/') ? basePath : `${basePath}/`);
   const effectiveMissingKey = Boolean(missingKey);
@@ -135,6 +137,7 @@ export function renderSubscriptionPanel({
       subConverterConfig: DEFAULTS.SUB_CONVERTER_CONFIG,
       subName: DEFAULTS.SUB_NAME,
     },
+    qrSvgs: effectiveSubsUnlocked && qrSvgs && typeof qrSvgs === 'object' ? qrSvgs : {},
   });
 
   const COPY_ICON =
@@ -721,7 +724,19 @@ let currentState = {
   defaults: { ...(INIT.defaults || {}) },
 };
 let activeModalUrl = '';
+let activeModalRoute = '';
 let feedbackTimer;
+const qrSvgCache = new Map();
+function svgToDataUri(svg) {
+  return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+}
+if (INIT.qrSvgs && typeof INIT.qrSvgs === 'object') {
+  for (const [k, v] of Object.entries(INIT.qrSvgs)) {
+    if (typeof v === 'string' && v.includes('<svg')) {
+      qrSvgCache.set(k, svgToDataUri(v));
+    }
+  }
+}
 let sizesLoaded = false;
 let sizesLoading = false;
 let sizeEpoch = 0;
@@ -1100,13 +1115,46 @@ async function loadConfigFromServer() {
   } catch {}
 }
 
+async function loadQrDataUri(route) {
+  const cached = qrSvgCache.get(route);
+  if (cached) return cached;
+  const res = await fetchWithTimeout('auto-qr.svg?target=' + encodeURIComponent(route), {}, 15000);
+  if (!res.ok) throw Error('HTTP ' + res.status);
+  const svg = await res.text();
+  if (!svg.includes('<svg')) throw Error('Invalid SVG');
+  const uri = svgToDataUri(svg);
+  qrSvgCache.set(route, uri);
+  return uri;
+}
+
+function prefetchAllQrCodes() {
+  if (currentState.startupLocked || !currentState.subsUnlocked) return;
+  for (const route of ['raw', 'auto', 'base64', 'clash', 'sing-box']) {
+    if (!qrSvgCache.has(route)) {
+      loadQrDataUri(route).catch(() => {});
+    }
+  }
+}
+
 function openQrModal(route, fileLabel) {
   if (currentState.startupLocked || !currentState.subsUnlocked) return;
   const targetUrl = absUrl(route);
   activeModalUrl = targetUrl;
+  activeModalRoute = route;
+  const img = document.getElementById('qr-modal-img');
   document.getElementById('qr-modal-title').textContent = fileLabel.toUpperCase() + ' QR';
-  document.getElementById('qr-modal-img').src = 'auto-qr.svg?target=' + encodeURIComponent(route);
   document.getElementById('qr-modal-url').textContent = targetUrl;
+  const cached = qrSvgCache.get(route);
+  if (cached) {
+    img.src = cached;
+  } else {
+    img.removeAttribute('src');
+    loadQrDataUri(route)
+      .then((uri) => {
+        if (activeModalRoute === route) img.src = uri;
+      })
+      .catch(() => {});
+  }
   document.getElementById('qr-modal').hidden = false;
 }
 
@@ -1175,6 +1223,7 @@ document.getElementById('config-form').addEventListener('submit', async (e) => {
     fillConfigForm(false);
     syncReadiness(data);
     if (currentState.subsUnlocked && !wasUnlocked) {
+      prefetchAllQrCodes();
       showToast(tr('savedUnlocked'));
     } else if (!currentState.subsUnlocked) {
       showToast(tr('savedStillLocked'), true);

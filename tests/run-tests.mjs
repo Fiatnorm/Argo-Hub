@@ -987,6 +987,7 @@ describe('Worker integration tests (AGH / Argo-Hub)', () => {
     const html = await htmlRes.text();
     assert.ok(html.includes('"startupLocked":false'));
     assert.ok(html.includes('"subsUnlocked":false'));
+    assert.ok(html.includes('"qrSvgs":{}'));
     assert.ok(html.includes('"missingRawNodeUrl":true'));
     assert.ok(html.includes('"missingPreferredIpUrl":true'));
     assert.ok(html.includes('href="#config" data-view="config"'));
@@ -1029,7 +1030,12 @@ describe('Worker integration tests (AGH / Argo-Hub)', () => {
     assert.ok(!unlockedHtml.includes('id="hero-qr-img"'));
     const qrRes = await handle(new Request('https://worker.test/s3cr3t-t0k3n/auto-qr.svg'), env);
     assert.equal(qrRes.status, 200);
+    assert.equal(qrRes.headers.get('Cache-Control'), 'private, max-age=3600');
     assert.ok((await qrRes.text()).includes('<svg'));
+    // Unlocked HTML pre-renders all 5 QR SVGs for zero-latency modal display
+    for (const r of ['raw', 'auto', 'base64', 'clash', 'sing-box']) {
+      assert.ok(unlockedHtml.includes(`"${r}":"\\u003c?xml`), `Expected pre-rendered QR for ${r}`);
+    }
   });
 
   it('serves EdgeTunnel Nginx disguise for root, /favicon.ico, and wrong key when KEY and KV are set', async () => {
