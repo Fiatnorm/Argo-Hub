@@ -2,7 +2,7 @@
 
 ## 项目与边界
 
-- 项目正式名称为 **Argo-Hub**，简称 **AGH**，当前版本 **v2026.12.26.02**（版本号统一采用日期格式 `vYYYY.MM.DD.NN`，同日发布按 `01`、`02` 递增；`package.json` 记为 `YYYY.MM.DD.NN`）。面向 Cloudflare Workers 与 Cloudflare Pages，为 Argo-Xray (AGX) 与 Argo-Singbox (AGS) 提供优选节点订阅生成与管理面板。
+- 项目正式名称为 **Argo-Hub**，简称 **AGH**，当前版本 **v2026.12.26.03**（版本号统一采用日期格式 `vYYYY.MM.DD.NN`，同日发布按 `01`、`02` 递增；`package.json` 记为 `YYYY.MM.DD.NN`）。面向 Cloudflare Workers 与 Cloudflare Pages，为 Argo-Xray (AGX) 与 Argo-Singbox (AGS) 提供优选节点订阅生成与管理面板。
 - 运行入口：`src/index.js`（Workers）与 `functions/[[path]].js`（Pages Catch-all Adapter）。单文件构建产物为 `dist/_worker.js`，由零依赖脚本 `build.mjs` 生成。
 - 源码模块：`src/assets.js`、`src/config.js`、`src/ip-parser.js`、`src/allocator.js`、`src/protocols.js`、`src/subconverter.js`、`src/qrcode.js`、`src/ui.js`、`src/index.js`。
   - 新增源码模块时必须同步加入 `build.mjs` 的 `MODULES` 列表。

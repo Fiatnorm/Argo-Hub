@@ -611,9 +611,12 @@ describe('Subconverter probe, fallback & QR generator', () => {
     assert.ok(patched.includes('direct-nameserver:'));
     assert.ok(patched.includes('"https://8.8.8.8/dns-query#🚀 节点选择"'));
     assert.ok(patched.includes('"https://1.1.1.1/dns-query#🚀 节点选择"'));
-    assert.ok(patched.includes('"geosite:category-anticensorship,+.services.googleapis.cn,+.xn--ngstr-lra8j.com":'));
-    assert.ok(patched.includes('"+.lan,+.local,+.localdomain,+.localhost,+.home.arpa,localhost,geosite:private":'));
-    assert.ok(patched.includes('"geosite:cn,geosite:geolocation-cn":'));
+    assert.ok(patched.includes('"geosite:category-anticensorship":'));
+    assert.ok(patched.includes('"+.services.googleapis.cn,+.xn--ngstr-lra8j.com":'));
+    assert.ok(patched.includes('"geosite:private":'));
+    assert.ok(patched.includes('"+.lan,+.local,+.localdomain,+.localhost,+.home.arpa,localhost":'));
+    assert.ok(patched.includes('"geosite:cn,geolocation-cn":'));
+    assert.ok(!patched.includes('geosite:cn,geosite:geolocation-cn'));
     assert.ok(patched.includes('- GEOIP,CN,DIRECT,no-resolve'));
     assert.equal((patched.match(/no-resolve/g) || []).length, 2);
 
