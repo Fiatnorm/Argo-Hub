@@ -12,6 +12,7 @@ import {
   normalizeBackendUrl,
   timingSafeEqualStr,
 } from './config.js';
+import { readResponseBufferWithLimit } from './ip-parser.js';
 import {
   base64EncodeUtf8,
   restoreRedactedJsonValue,
@@ -19,6 +20,36 @@ import {
 } from './protocols.js';
 
 const SUBCONVERTER_TEXT_ENCODER = new TextEncoder();
+const SUBCONVERTER_TEXT_DECODER = new TextDecoder('utf-8');
+const MAX_CONVERTED_RESPONSE_BYTES = 10 * 1024 * 1024;
+const PROXY_GROUP_EXCLUDE_RE =
+  /直连|direct|拦截|reject|block|广告|ban|漏网|final|自动|auto|故障|fallback|负载|balance/i;
+
+/**
+ * Pick the primary manual proxy selector group name from candidate `{ name, isSelect }[]`.
+ * Shared by Clash/Mihomo YAML and Sing-Box JSON hot-patchers so selection priority stays aligned.
+ * @param {Array<{ name: string, isSelect: boolean }>} candidates
+ * @returns {string | null}
+ */
+function pickPrimaryProxyGroup(candidates) {
+  if (!Array.isArray(candidates) || candidates.length === 0) return null;
+
+  const exactPreferred = candidates.find((g) => g.name === '🚀 节点选择');
+  if (exactPreferred) return exactPreferred.name;
+
+  const selectors = candidates.filter((g) => g.isSelect && !PROXY_GROUP_EXCLUDE_RE.test(g.name));
+
+  const cnSelect = selectors.find((g) => /节点选择|代理选择|国外流量/.test(g.name));
+  if (cnSelect) return cnSelect.name;
+
+  const enSelect = selectors.find((g) => /^(?:proxy|proxies|select)$/i.test(g.name));
+  if (enSelect) return enSelect.name;
+
+  if (selectors.length > 0) return selectors[0].name;
+
+  const anySelect = candidates.find((g) => g.isSelect);
+  return anySelect ? anySelect.name : candidates[0].name;
+}
 
 /**
  * Compute HMAC-SHA256 hex digest using Web Crypto API.
@@ -437,37 +468,301 @@ export async function buildSubconverterUrl({
   return `${backend}/sub?${query.toString()}`;
 }
 
-const CLASH_BASE_DNS_BLOCK = `dns:
-  enable: true
-  default-nameserver:
-    - 223.5.5.5
-    - 119.29.29.29
-    - 114.114.114.114
-  use-hosts: true
-  nameserver:
-    - https://sm2.doh.pub/dns-query
-    - https://dns.alidns.com/dns-query
-  fallback:
-    - 8.8.4.4
-    - 208.67.220.220
-  fallback-filter:
-    geoip: true
-    geoip-code: CN
-    ipcidr:
-      - 240.0.0.0/4
-      - 127.0.0.1/32
-      - 0.0.0.0/32
-    domain:
-      - '+.google.com'
-      - '+.facebook.com'
-      - '+.youtube.com'
-`;
+/**
+ * Extract the top-level YAML block range `[startIdx, endIdx)` for a given key (e.g. `dns`, `proxy-groups`, `rules`).
+ * Returns `null` if the key does not exist at column 0.
+ * @param {string[]} lines
+ * @param {string} key
+ * @returns {{ startIdx: number, endIdx: number } | null}
+ */
+function findYamlTopLevelSection(lines, key) {
+  const headerRe = new RegExp(`^${key}:\\s*(?:#.*)?$`);
+  let startIdx = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (headerRe.test(lines[i])) {
+      startIdx = i;
+      break;
+    }
+  }
+  if (startIdx === -1) return null;
+
+  let endIdx = lines.length;
+  for (let i = startIdx + 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (!line.trim() || /^\s*#/.test(line)) continue;
+    // Another top-level key at column 0
+    if (/^[A-Za-z0-9_-]+\s*:/.test(line)) {
+      endIdx = i;
+      break;
+    }
+  }
+  return { startIdx, endIdx };
+}
 
 /**
- * Patch Clash YAML output from subconverter (adapted from EdgeTunnel's
- * `Clash订阅配置文件热补丁`):
- * - Normalizes `mode: Rule` to lowercase `mode: rule`
- * - Injects a standard base `dns:` block when missing
+ * Strip surrounding single or double YAML quotes from a scalar string.
+ * @param {string} raw
+ * @returns {string}
+ */
+function unquoteYamlScalar(raw) {
+  const trimmed = String(raw || '').trim();
+  if (trimmed.length >= 2) {
+    if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
+      return trimmed.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+    }
+    if (trimmed.startsWith("'") && trimmed.endsWith("'")) {
+      return trimmed.slice(1, -1).replace(/''/g, "'");
+    }
+  }
+  return trimmed;
+}
+
+/**
+ * Escape a string for safe insertion inside a YAML double-quoted scalar.
+ * @param {string} value
+ * @returns {string}
+ */
+function escapeYamlDoubleQuoted(value) {
+  return String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
+/**
+ * Detect the primary manual proxy selector group name from a Clash/Mihomo YAML `proxy-groups:` block.
+ * Falls back to `null` when no proxy group exists so generated DNS entries never reference a missing group.
+ * @param {string} yaml
+ * @returns {string | null}
+ */
+function detectClashProxyGroupName(yaml) {
+  const lines = String(yaml || '').split(/\r?\n/);
+  const section = findYamlTopLevelSection(lines, 'proxy-groups');
+  if (!section) return null;
+
+  const groups = [];
+  let current = null;
+  for (let i = section.startIdx + 1; i < section.endIdx; i++) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+
+    // Flow style: - { name: "...", type: select, ... }
+    if (trimmed.startsWith('- {')) {
+      let full = trimmed;
+      let j = i;
+      while (!full.includes('}') && j + 1 < section.endIdx) {
+        j++;
+        full += ' ' + lines[j].trim();
+      }
+      const nameMatch = full.match(/name:\s*("(?:\\.|[^"])*"|'(?:''|[^'])*'|[^,}]+)/);
+      const typeMatch = full.match(/type:\s*("(?:\\.|[^"])*"|'(?:''|[^'])*'|[^,}]+)/);
+      if (nameMatch) {
+        groups.push({
+          name: unquoteYamlScalar(nameMatch[1]),
+          type: typeMatch ? unquoteYamlScalar(typeMatch[1]).toLowerCase() : '',
+        });
+      }
+      i = j;
+      current = null;
+      continue;
+    }
+
+    // Block style: - name: ...
+    const blockName = trimmed.match(/^-\s+name:\s*(.+)$/);
+    if (blockName) {
+      current = { name: unquoteYamlScalar(blockName[1]), type: '' };
+      groups.push(current);
+      continue;
+    }
+    if (current) {
+      const typeMatch = trimmed.match(/^type:\s*(.+)$/);
+      if (typeMatch && !current.type) {
+        current.type = unquoteYamlScalar(typeMatch[1]).toLowerCase();
+      }
+    }
+  }
+
+  return pickPrimaryProxyGroup(
+    groups.map((g) => ({ name: g.name, isSelect: g.type === 'select' }))
+  );
+}
+
+/**
+ * Determine whether an existing Clash `dns:` section uses the legacy leaky template
+ * (domestic default `nameserver` with no `nameserver-policy` and no `proxy-server-nameserver`).
+ * @param {string} dnsSectionText
+ * @returns {boolean}
+ */
+function isLeakyLegacyClashDnsBlock(dnsSectionText) {
+  const lower = String(dnsSectionText || '').toLowerCase();
+  if (/^\s*enable:\s*false\b/m.test(lower)) return false;
+  if (/^\s*nameserver-policy\s*:/m.test(lower)) return false;
+  if (/^\s*proxy-server-nameserver\s*:/m.test(lower)) return false;
+
+  const nameserverMatch = lower.match(/^\s*nameserver\s*:\s*\r?\n([\s\S]*?)(?=^\s{0,2}[a-z0-9_-]+\s*:|$)/m);
+  if (!nameserverMatch) return false;
+  const nsBlock = nameserverMatch[1];
+  return /(sm2\.doh\.pub|doh\.pub|dns\.alidns\.com|alidns\.com|223\.5\.5\.5|119\.29\.29\.29|114\.114\.114\.114|1\.12\.12\.12)/.test(
+    nsBlock
+  );
+}
+
+/**
+ * Build anti-DNS-leak Mihomo/Clash DNS block aligned with `Mihomo-Bypass-China/base-mihomo.yaml`.
+ * Uses whitelist split DNS: default remote DoH routed via the active proxy selector group,
+ * domestic DoH reserved for `proxy-server-nameserver`, `direct-nameserver`, and CN domains.
+ * @param {string | null} proxyGroup
+ * @param {string} eol
+ * @returns {string}
+ */
+function buildClashAntiLeakDnsBlock(proxyGroup, eol = '\n') {
+  const remoteSuffix = proxyGroup ? `#${escapeYamlDoubleQuoted(proxyGroup)}` : '';
+  const remoteDohLines = [
+    `    - "https://8.8.8.8/dns-query${remoteSuffix}"`,
+    `    - "https://1.1.1.1/dns-query${remoteSuffix}"`,
+  ];
+  const policyRemoteLines = [
+    `      - "https://8.8.8.8/dns-query${remoteSuffix}"`,
+    `      - "https://1.1.1.1/dns-query${remoteSuffix}"`,
+  ];
+
+  return [
+    'dns:',
+    '  enable: true',
+    '  cache-algorithm: arc',
+    '  listen: 127.0.0.1:1053',
+    '  ipv6: false',
+    '  enhanced-mode: fake-ip',
+    '  fake-ip-range: 198.18.0.1/16',
+    '  fake-ip-filter-mode: blacklist',
+    '  fake-ip-filter:',
+    '    - "*.lan"',
+    '    - "*.local"',
+    '    - "*.localdomain"',
+    '    - "*.localhost"',
+    '    - "*.home.arpa"',
+    '    - "localhost"',
+    '    - "+.msftconnecttest.com"',
+    '    - "+.msftncsi.com"',
+    '    - "+.ntp.org"',
+    '    - "time.*.com"',
+    '    - "time.*.gov"',
+    '    - "time.*.edu.cn"',
+    '    - "geosite:private"',
+    '    - "geosite:connectivity-check"',
+    '  respect-rules: true',
+    '  default-nameserver:',
+    '    - 1.12.12.12',
+    '    - 223.5.5.5',
+    '  proxy-server-nameserver:',
+    '    - "https://1.12.12.12/dns-query#DIRECT"',
+    '    - "https://223.5.5.5/dns-query#DIRECT"',
+    '  direct-nameserver:',
+    '    - "https://1.12.12.12/dns-query#DIRECT"',
+    '    - "https://223.5.5.5/dns-query#DIRECT"',
+    '  nameserver:',
+    ...remoteDohLines,
+    '  nameserver-policy:',
+    '    "geosite:category-anticensorship,+.services.googleapis.cn,+.xn--ngstr-lra8j.com":',
+    ...policyRemoteLines,
+    '    "+.lan,+.local,+.localdomain,+.localhost,+.home.arpa,localhost":',
+    '      - system',
+    '    "geosite:cn,geosite:geolocation-cn":',
+    '      - "https://1.12.12.12/dns-query#DIRECT"',
+    '      - "https://223.5.5.5/dns-query#DIRECT"',
+  ].join(eol);
+}
+
+/**
+ * Build Mihomo `sniffer:` block aligned with `Mihomo-Bypass-China/base-mihomo.yaml`.
+ * @param {string} eol
+ */
+function buildClashSnifferBlock(eol = '\n') {
+  return [
+    'sniffer:',
+    '  enable: true',
+    '  force-dns-mapping: true',
+    '  parse-pure-ip: true',
+    '  override-destination: true',
+    '  sniff:',
+    '    HTTP:',
+    '      ports: [80, 8080-8880]',
+    '      override-destination: true',
+    '    TLS:',
+    '      ports: [443, 8443]',
+    '    QUIC:',
+    '      ports: [443, 8443]',
+    '  skip-domain:',
+    '    - "Mijia Cloud"',
+    '    - "+.push.apple.com"',
+    '    - "dlg.io.mi.com"',
+  ].join(eol);
+}
+
+/**
+ * Build Mihomo `profile:` block aligned with `Mihomo-Bypass-China/base-mihomo.yaml`.
+ * @param {string} eol
+ */
+function buildClashProfileBlock(eol = '\n') {
+  return [
+    'profile:',
+    '  store-selected: true',
+    '  store-fake-ip: false',
+  ].join(eol);
+}
+
+/**
+ * Build Mihomo `geodata-mode` & `geox-url` block aligned with `Mihomo-Bypass-China/base-mihomo.yaml`
+ * so `geosite:*` DNS policies work reliably via `testingcf.jsdelivr.net`.
+ * @param {string} eol
+ */
+function buildClashGeoxBlock(clashYaml, eol = '\n') {
+  const lines = [];
+  if (!/^geodata-mode\s*:/m.test(clashYaml)) {
+    lines.push('geodata-mode: true');
+  }
+  if (!/^geo-auto-update\s*:/m.test(clashYaml)) {
+    lines.push('geo-auto-update: true');
+  }
+  if (!/^geo-update-interval\s*:/m.test(clashYaml)) {
+    lines.push('geo-update-interval: 24');
+  }
+  lines.push(
+    'geox-url:',
+    '  geoip: https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.dat',
+    '  geosite: https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geosite.dat',
+    '  mmdb: https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/country.mmdb',
+    '  asn: https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/GeoLite2-ASN.mmdb'
+  );
+  return lines.join(eol);
+}
+
+/**
+ * Ensure `GEOIP` / `IP-CIDR` / `IP-CIDR6` rules inside the top-level `rules:` block carry
+ * `,no-resolve` so unmatched domains do not trigger premature local DNS resolution leaks.
+ * @param {string[]} lines
+ */
+function ensureClashIpRulesNoResolve(lines) {
+  const section = findYamlTopLevelSection(lines, 'rules');
+  if (!section) return;
+  for (let i = section.startIdx + 1; i < section.endIdx; i++) {
+    const line = lines[i];
+    if (!/^\s*-\s*(?:GEOIP|IP-CIDR|IP-CIDR6)\s*,/i.test(line)) continue;
+    if (/,\s*no-resolve\b/i.test(line)) continue;
+    const match = line.match(/^(\s*-\s*(?:GEOIP|IP-CIDR|IP-CIDR6)\s*,[^,#\r\n]+,[^,#\r\n]+?)(\s*(?:#.*)?)$/i);
+    if (match) {
+      lines[i] = `${match[1]},no-resolve${match[2]}`;
+    }
+  }
+}
+
+/**
+ * Patch Clash / Mihomo YAML output from subconverter (aligned with `Mihomo-Bypass-China/base-mihomo.yaml`):
+ * - Strips optional BOM and normalizes top-level `mode: Rule` to lowercase `mode: rule`
+ * - Injects anti-DNS-leak `dns:` block (`fake-ip`, `respect-rules`, `proxy-server-nameserver`,
+ *   `direct-nameserver`, remote DoH `nameserver` via detected proxy selector, `nameserver-policy`,
+ *   and `ipv6: false`) when missing, or replaces legacy leaky domestic-first `dns:` blocks
+ * - Injects `ipv6: false`, `profile:` (`store-fake-ip: false`), `geodata-mode`/`geox-url`, and
+ *   `sniffer:` when missing
+ * - Appends `,no-resolve` to `GEOIP` / `IP-CIDR` / `IP-CIDR6` rules missing it
  *
  * Intentionally omits EdgeTunnel-specific per-UUID `ech-opts` / `grpc-user-agent`
  * node mutations so AGH preserves original node parameters verbatim.
@@ -478,9 +773,54 @@ export function patchClashConfig(rawYaml) {
   let clashYaml = String(rawYaml ?? '')
     .replace(/^\uFEFF/, '')
     .replace(/^mode:\s*Rule\b/gm, 'mode: rule');
-  if (!/^dns:\s*(?:\r?\n|$)/m.test(clashYaml)) {
-    clashYaml = CLASH_BASE_DNS_BLOCK + clashYaml;
+  const eol = clashYaml.includes('\r\n') ? '\r\n' : '\n';
+  const proxyGroup = detectClashProxyGroupName(clashYaml);
+  const lines = clashYaml.split(/\r?\n/);
+
+  ensureClashIpRulesNoResolve(lines);
+
+  const dnsSection = findYamlTopLevelSection(lines, 'dns');
+  const dnsBlock = buildClashAntiLeakDnsBlock(proxyGroup, eol);
+  if (dnsSection) {
+    const existingDnsText = lines.slice(dnsSection.startIdx, dnsSection.endIdx).join('\n');
+    if (isLeakyLegacyClashDnsBlock(existingDnsText)) {
+      lines.splice(dnsSection.startIdx, dnsSection.endIdx - dnsSection.startIdx, ...dnsBlock.split(eol));
+    }
   }
+
+  clashYaml = lines.join(eol);
+
+  const prepends = [];
+  if (!/^ipv6\s*:/m.test(clashYaml)) {
+    prepends.push('ipv6: false');
+  }
+  if (!/^profile\s*:/m.test(clashYaml)) {
+    prepends.push(buildClashProfileBlock(eol));
+  }
+  if (!/^geox-url\s*:/m.test(clashYaml)) {
+    prepends.push(buildClashGeoxBlock(clashYaml, eol));
+  }
+  if (!/^sniffer\s*:/m.test(clashYaml)) {
+    prepends.push(buildClashSnifferBlock(eol));
+  }
+  if (!dnsSection) {
+    prepends.push(dnsBlock);
+  }
+
+  if (prepends.length > 0) {
+    const insertText = prepends.join(eol + eol) + eol + eol;
+    const outLines = clashYaml.split(/\r?\n/);
+    const proxiesSection = findYamlTopLevelSection(outLines, 'proxies');
+    if (proxiesSection && proxiesSection.startIdx > 0) {
+      const before = outLines.slice(0, proxiesSection.startIdx).join(eol);
+      const after = outLines.slice(proxiesSection.startIdx).join(eol);
+      const sep = before.endsWith(eol) ? '' : eol + eol;
+      clashYaml = `${before}${sep}${insertText}${after}`;
+    } else {
+      clashYaml = `${insertText}${clashYaml}`;
+    }
+  }
+
   return clashYaml;
 }
 
@@ -543,7 +883,40 @@ export function patchSingboxConfig(rawJson) {
 }
 
 /**
+ * Detect the primary proxy outbound tag (selector/urltest) from a Sing-Box config
+ * so synthesized remote DNS and rule_set downloads route through the user's proxy group.
+ * @param {any} config
+ * @returns {string | null}
+ */
+function detectSingboxProxyGroupTag(config) {
+  const outbounds = Array.isArray(config?.outbounds) ? config.outbounds : [];
+  const candidates = outbounds.filter(
+    (o) => o && typeof o === 'object' && typeof o.tag === 'string' && o.tag.trim() && (o.type === 'selector' || o.type === 'urltest')
+  );
+  if (candidates.length === 0) {
+    const routeFinal = typeof config?.route?.final === 'string' ? config.route.final.trim() : '';
+    if (routeFinal && !/^(direct|block|reject)$/i.test(routeFinal)) {
+      return routeFinal;
+    }
+    return null;
+  }
+
+  return pickPrimaryProxyGroup(
+    candidates.map((o) => ({ name: o.tag, isSelect: o.type === 'selector' }))
+  );
+}
+
+/**
  * In-place Sing-Box 1.12+ config hot-patcher operating on an already-parsed object.
+ * Combines EdgeTunnel 1.12+ field migration with Throne / v2rayN Bypass-China anti-DNS-leak defaults:
+ * - Migrates `geoip`/`source_geoip`/`geosite` to remote binary `.srs` `rule_set` + `experimental.cache_file`
+ * - Migrates TUN inbound legacy fields and ensures `hijack-dns` rule exists when TUN is present
+ * - Replaces `1.1.1.1`/`1.0.0.1` with `8.8.8.8`/`8.8.4.4` strictly inside `dns.servers`
+ * - Synthesizes anti-leak whitelist split DNS (`dns-remote` / `dns-direct` / `dns-local`,
+ *   anti-censorship priority, `geosite-cn` & `geosite-geolocation-cn` direct, `final: 'dns-remote'`,
+ *   `strategy: 'ipv4_only'`, and `route.default_domain_resolver`) when `dns` is missing or empty
+ * - Repairs missing `route.default_domain_resolver` / `dns.final` / `dns.strategy` on migrated configs
+ *
  * Returns the mutated object on success, or `null` if an unexpected error occurs.
  */
 function patchSingboxConfigObject(config) {
@@ -562,22 +935,29 @@ function patchSingboxConfigObject(config) {
       typeof rule.server === 'string'
         ? rule.server
         : null;
+    const proxyGroupTag = detectSingboxProxyGroupTag(config);
 
-    const addRuleSet = (type, code) => {
+    const addRuleSet = (type, code, { defaultDetour = null, source = 'sagernet' } = {}) => {
       if (!code || typeof code !== 'string') return null;
       const route = ensureRoute();
       const tag = `${type}-${code}`;
       const ruleSet = toArray(route.rule_set);
       if (!ruleSet.some((item) => item?.tag === tag)) {
         const legacyOptions = type === 'geoip' ? route.geoip : route.geosite;
+        const detour =
+          source === 'metacubex'
+            ? defaultDetour || null
+            : legacyOptions?.download_detour || defaultDetour || null;
+        const url =
+          source === 'metacubex'
+            ? `https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/${type}/${code}.srs`
+            : `https://raw.githubusercontent.com/SagerNet/sing-${type}/rule-set/${tag}.srs`;
         ruleSet.push({
           tag,
           type: 'remote',
           format: 'binary',
-          url: `https://raw.githubusercontent.com/SagerNet/sing-${type}/rule-set/${tag}.srs`,
-          ...(legacyOptions?.download_detour
-            ? { download_detour: legacyOptions.download_detour }
-            : {}),
+          url,
+          ...(detour ? { download_detour: detour } : {}),
         });
         config.experimental =
           config.experimental && typeof config.experimental === 'object'
@@ -959,6 +1339,172 @@ function patchSingboxConfigObject(config) {
       delete dns.independent_cache;
     }
 
+    // Throne / v2rayN Bypass-China anti-DNS-leak defaults for Sing-Box 1.12+
+    // (1.12/1.13/1.14 compatible; avoids 1.14-only `evaluate`/`respond`/`race` actions)
+    const hasConfiguredDnsServers =
+      config.dns &&
+      typeof config.dns === 'object' &&
+      Array.isArray(config.dns.servers) &&
+      config.dns.servers.length > 0;
+
+    if (!hasConfiguredDnsServers) {
+      const antiCensorshipTag = addRuleSet('geosite', 'category-anticensorship', {
+        defaultDetour: proxyGroupTag,
+        source: 'metacubex',
+      });
+      const cnTag = addRuleSet('geosite', 'cn', {
+        defaultDetour: proxyGroupTag,
+        source: 'metacubex',
+      });
+      const geoCnTag = addRuleSet('geosite', 'geolocation-cn', {
+        defaultDetour: proxyGroupTag,
+        source: 'metacubex',
+      });
+
+      const dnsRemote = {
+        tag: 'dns-remote',
+        type: 'https',
+        server: '8.8.8.8',
+        path: '/dns-query',
+        domain_resolver: 'dns-local',
+        ...(proxyGroupTag ? { detour: proxyGroupTag } : {}),
+      };
+      const dnsDirect = {
+        tag: 'dns-direct',
+        type: 'https',
+        server: '223.5.5.5',
+        path: '/dns-query',
+        domain_resolver: 'dns-local',
+      };
+      const dnsLocal = {
+        tag: 'dns-local',
+        type: 'local',
+      };
+
+      const synthesizedRules = [
+        {
+          domain: 'localhost',
+          query_type: ['A'],
+          action: 'predefined',
+          rcode: 'NOERROR',
+          answer: ['*. IN A 127.0.0.1'],
+        },
+        {
+          domain: 'localhost',
+          query_type: ['AAAA'],
+          action: 'predefined',
+          rcode: 'NXDOMAIN',
+        },
+        {
+          rule_set: [antiCensorshipTag],
+          action: 'route',
+          server: 'dns-remote',
+        },
+        {
+          domain_suffix: ['services.googleapis.cn', 'xn--ngstr-lra8j.com'],
+          action: 'route',
+          server: 'dns-remote',
+        },
+        {
+          domain_regex: ['^[a-z][a-z0-9_-]*$'],
+          domain_suffix: ['lan', 'local', 'localdomain', 'localhost', 'home.arpa'],
+          action: 'route',
+          server: 'dns-local',
+        },
+        {
+          rule_set: [cnTag, geoCnTag],
+          action: 'route',
+          server: 'dns-direct',
+        },
+      ];
+
+      config.dns = {
+        servers: [dnsRemote, dnsDirect, dnsLocal],
+        rules: synthesizedRules,
+        final: 'dns-remote',
+        strategy: 'ipv4_only',
+      };
+
+      const route = ensureRoute();
+      if (route.default_domain_resolver === undefined) {
+        route.default_domain_resolver = {
+          server: 'dns-direct',
+          strategy: 'ipv4_only',
+        };
+      }
+      if (config.experimental?.cache_file && typeof config.experimental.cache_file === 'object') {
+        config.experimental.cache_file.store_fakeip ??= false;
+      }
+    } else {
+      const isDomesticServer = (s) => {
+        if (!s || typeof s !== 'object') return false;
+        const tag = String(s.tag || '').toLowerCase();
+        const srv = String(s.server || '').toLowerCase();
+        return (
+          s.type === 'local' ||
+          /(?:^|[-_])(?:direct|local|cn|alidns|dnspod)(?:$|[-_])|dns_cn/.test(tag) ||
+          /(?:223\.5\.5\.5|223\.6\.6\.6|1\.12\.12\.12|119\.29\.29\.29|114\.114\.114\.114|alidns|doh\.pub)/.test(srv)
+        );
+      };
+      const isRemoteServer = (s) => {
+        if (!s || typeof s !== 'object' || s.type === 'fakeip' || s.type === 'local') return false;
+        const tag = String(s.tag || '').toLowerCase();
+        const hasProxyDetour = typeof s.detour === 'string' && s.detour && !/^direct$/i.test(s.detour);
+        return (
+          !isDomesticServer(s) &&
+          (hasProxyDetour || /remote|proxy|google|foreign|overseas|cf/.test(tag))
+        );
+      };
+
+      const directCandidate = config.dns.servers.find((s) => typeof s?.tag === 'string' && isDomesticServer(s));
+      const remoteCandidate = config.dns.servers.find((s) => typeof s?.tag === 'string' && isRemoteServer(s));
+
+      const route = ensureRoute();
+      if (route.default_domain_resolver === undefined && directCandidate) {
+        route.default_domain_resolver = directCandidate.tag;
+      }
+
+      if (remoteCandidate) {
+        const currentFinalServer = config.dns.final
+          ? config.dns.servers.find((s) => s?.tag === config.dns.final)
+          : null;
+        if (!config.dns.final || isDomesticServer(currentFinalServer)) {
+          config.dns.final = remoteCandidate.tag;
+        }
+      }
+      if (!config.dns.strategy) {
+        config.dns.strategy = 'ipv4_only';
+      }
+    }
+
+    // Ensure TUN sniff & DNS hijack rules exist when a TUN inbound is present (Sing-Box 1.12+)
+    const hasTunInbound =
+      Array.isArray(config.inbounds) &&
+      config.inbounds.some((inbound) => inbound && typeof inbound === 'object' && inbound.type === 'tun');
+    if (hasTunInbound) {
+      const route = ensureRoute();
+      const routeRules = toArray(route.rules);
+      const hasSniff = routeRules.some(
+        (r) => r && typeof r === 'object' && r.action === 'sniff'
+      );
+      if (!hasSniff) {
+        routeRules.unshift({ action: 'sniff' });
+      }
+      const hasHijackDns = routeRules.some(
+        (r) => r && typeof r === 'object' && r.action === 'hijack-dns'
+      );
+      if (!hasHijackDns) {
+        const insertAt = routeRules.findIndex((r) => r?.action !== 'sniff' && r?.action !== 'resolve');
+        const hijackRule = { protocol: 'dns', action: 'hijack-dns' };
+        if (insertAt === -1) {
+          routeRules.push(hijackRule);
+        } else {
+          routeRules.splice(insertAt, 0, hijackRule);
+        }
+      }
+      route.rules = routeRules;
+    }
+
     if (config.route && typeof config.route === 'object') {
       delete config.route.geoip;
       delete config.route.geosite;
@@ -1035,7 +1581,13 @@ async function callSubconverterBackend({
       signal: controller.signal,
     });
 
-    const body = await response.text();
+    const contentLengthHeader = Number(response.headers.get('content-length') || 0);
+    if (Number.isFinite(contentLengthHeader) && contentLengthHeader > MAX_CONVERTED_RESPONSE_BYTES) {
+      response.body?.cancel?.().catch(() => {});
+      throw new Error(`响应体积过大 (${Math.round(contentLengthHeader / 1024 / 1024)}MB，上限 10MB)`);
+    }
+    const bodyBuffer = await readResponseBufferWithLimit(response, MAX_CONVERTED_RESPONSE_BYTES);
+    const body = SUBCONVERTER_TEXT_DECODER.decode(bodyBuffer);
     if (!response.ok) {
       const snippet = body.trim().slice(0, 160);
       throw new Error(

@@ -406,11 +406,13 @@ function computePenalty(mat) {
   return score;
 }
 
+const QR_TEXT_ENCODER = new TextEncoder();
+
 /**
  * Generate a QR code boolean matrix (array of Int8Array of 0/1).
  */
 export function generateQRMatrix(text) {
-  const bytes = new TextEncoder().encode(String(text || ''));
+  const bytes = QR_TEXT_ENCODER.encode(String(text || ''));
   const version = chooseVersion(bytes.length);
   const dataCodewords = buildDataCodewords(bytes, version);
   const finalCodewords = interleaveBlocks(dataCodewords, version);

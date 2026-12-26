@@ -571,13 +571,74 @@ describe('Subconverter probe, fallback & QR generator', () => {
     assert.equal(emptyCheck.backend, '');
   });
 
-  it('hot-patches Clash YAML (mode: Rule -> rule and base dns block injection)', () => {
-    const patched = patchClashConfig('mode: Rule\nproxies:\n  - name: n1\n');
-    assert.ok(patched.includes('mode: rule'));
-    assert.ok(!patched.includes('mode: Rule'));
-    assert.ok(/^dns:\n\s+enable: true/m.test(patched));
+  it('hot-patches Clash/Mihomo YAML with anti-DNS-leak template (base-mihomo.yaml)', () => {
+    const sample = [
+      'mode: Rule',
+      'proxies:',
+      '  - name: n1',
+      'proxy-groups:',
+      '  - name: 🚀 节点选择',
+      '    type: select',
+      '    proxies:',
+      '      - n1',
+      'rules:',
+      '  - GEOIP,CN,DIRECT',
+      '  - IP-CIDR,1.2.3.0/24,DIRECT,no-resolve',
+      '  - MATCH,🚀 节点选择',
+    ].join('\n');
+    const patched = patchClashConfig(sample);
+    assert.ok(patched.startsWith('mode: rule\n'));
+    assert.ok(!/^mode:\s*Rule\b/m.test(patched));
+    assert.ok(/^ipv6:\s*false$/m.test(patched));
+    assert.ok(/^profile:\n\s+store-selected:\s*true\n\s+store-fake-ip:\s*false/m.test(patched));
+    assert.ok(/^geodata-mode:\s*true$/m.test(patched));
+    assert.ok(patched.includes('testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geosite.dat'));
+    assert.ok(/^sniffer:\n\s+enable:\s*true/m.test(patched));
+    assert.ok(/^dns:\n\s+enable:\s*true/m.test(patched));
+    assert.ok(patched.includes('enhanced-mode: fake-ip'));
+    assert.ok(patched.includes('respect-rules: true'));
+    assert.ok(patched.includes('proxy-server-nameserver:'));
+    assert.ok(patched.includes('direct-nameserver:'));
+    assert.ok(patched.includes('"https://8.8.8.8/dns-query#🚀 节点选择"'));
+    assert.ok(patched.includes('"https://1.1.1.1/dns-query#🚀 节点选择"'));
+    assert.ok(patched.includes('"geosite:category-anticensorship,+.services.googleapis.cn,+.xn--ngstr-lra8j.com":'));
+    assert.ok(patched.includes('"geosite:cn,geosite:geolocation-cn":'));
+    assert.ok(patched.includes('- GEOIP,CN,DIRECT,no-resolve'));
+    assert.equal((patched.match(/no-resolve/g) || []).length, 2);
 
-    // Existing dns: block must not be duplicated; inline "mode: Rule" inside names stays untouched
+    // Replaces legacy leaky domestic-first dns: block automatically
+    const leakyYaml = [
+      'mode: Rule',
+      'dns:',
+      '  enable: true',
+      '  nameserver:',
+      '    - https://sm2.doh.pub/dns-query',
+      '    - https://dns.alidns.com/dns-query',
+      '  fallback:',
+      '    - 8.8.4.4',
+      'proxies:',
+      '  - name: n1',
+      'proxy-groups:',
+      '  - { name: "PROXY", type: select, proxies: [n1] }',
+    ].join('\n');
+    const fixedLeaky = patchClashConfig(leakyYaml);
+    assert.equal((fixedLeaky.match(/^dns:/gm) || []).length, 1);
+    assert.ok(!fixedLeaky.includes('sm2.doh.pub'));
+    assert.ok(fixedLeaky.includes('"https://8.8.8.8/dns-query#PROXY"'));
+    assert.ok(fixedLeaky.includes('proxy-server-nameserver:'));
+
+    // Without proxy-groups:, omits #GROUP suffix cleanly to avoid dangling references
+    const noGroup = patchClashConfig('proxies:\n  - name: n1\n');
+    assert.ok(noGroup.includes('- "https://8.8.8.8/dns-query"'));
+    assert.ok(!noGroup.includes('#🚀 节点选择'));
+
+    // Avoids duplicating geodata-mode when already present without geox-url, and is idempotent
+    const withGeodataOnly = patchClashConfig('geodata-mode: true\nproxies:\n  - name: n1\n');
+    assert.equal((withGeodataOnly.match(/^geodata-mode\s*:/gm) || []).length, 1);
+    assert.equal((withGeodataOnly.match(/^geox-url\s*:/gm) || []).length, 1);
+    assert.equal(patchClashConfig(patched), patched);
+
+    // Existing custom dns: block (enable: false) must not be duplicated or overwritten; inline "mode: Rule" untouched
     const withDns = '\uFEFFmode: Rule\r\ndns:\r\n  enable: false\r\nproxies:\r\n  - name: "foo mode: Rule"\r\n';
     const patchedExisting = patchClashConfig(withDns);
     assert.equal((patchedExisting.match(/^dns:/gm) || []).length, 1);
@@ -761,6 +822,10 @@ describe('Subconverter probe, fallback & QR generator', () => {
       action: 'sniff',
       timeout: '300ms',
     });
+    assert.deepEqual(patched.route.rules[2], {
+      protocol: 'dns',
+      action: 'hijack-dns',
+    });
 
     // Legacy route.geoip / route.geosite migrated to remote .srs rule_set + cache_file
     assert.equal(patched.route.geoip, undefined);
@@ -778,17 +843,17 @@ describe('Subconverter probe, fallback & QR generator', () => {
     assert.ok(cnRs.url.endsWith('/geoip-cn.srs'));
 
     // Route rules patched
-    const privateCnRule = patched.route.rules[2];
+    const privateCnRule = patched.route.rules[3];
     assert.equal(privateCnRule.action, 'route');
     assert.equal(privateCnRule.ip_is_private, true);
     assert.deepEqual(privateCnRule.rule_set, ['geoip-cn']);
     assert.equal(privateCnRule.geoip, undefined);
 
-    const srcGeoipRule = patched.route.rules[3];
+    const srcGeoipRule = patched.route.rules[4];
     assert.equal(srcGeoipRule.rule_set_ip_cidr_match_source, true);
     assert.deepEqual(srcGeoipRule.rule_set, ['geoip-us']);
 
-    const logicalRule = patched.route.rules[4];
+    const logicalRule = patched.route.rules[5];
     assert.equal(logicalRule.rules[0].geosite, undefined);
     assert.deepEqual(logicalRule.rules[0].rule_set, ['geosite-geolocation-!cn']);
 
@@ -849,10 +914,79 @@ describe('Subconverter probe, fallback & QR generator', () => {
 
     // NTP detour DIRECT removed & REJECT block outbound appended
     assert.equal(patched.ntp.detour, undefined);
+    assert.equal(patched.dns.final, 'dns_proxy');
+    assert.equal(patched.dns.strategy, 'ipv4_only');
     assert.ok(patched.outbounds.some((o) => o.type === 'block' && o.tag === 'REJECT'));
     // Original node untouched
     assert.equal(patched.outbounds[0].uuid, 'keep-me');
     assert.equal(patched.outbounds[0].tls, undefined);
+  });
+
+  it('synthesizes Throne/v2rayN Bypass-China anti-leak DNS for Sing-Box 1.12+ when dns is missing', () => {
+    const minimal = {
+      inbounds: [{ type: 'tun', tag: 'tun-in' }],
+      outbounds: [
+        { type: 'vless', tag: 'node-1', uuid: 'keep-me' },
+        { type: 'selector', tag: '🚀 节点选择', outbounds: ['node-1'] },
+        { type: 'direct', tag: 'DIRECT' },
+      ],
+      route: { rules: [{ geoip: ['cn'], outbound: 'DIRECT' }] },
+    };
+    const patched = JSON.parse(patchSingboxConfig(JSON.stringify(minimal)));
+    assert.equal(patched.dns.final, 'dns-remote');
+    assert.equal(patched.dns.strategy, 'ipv4_only');
+    assert.deepEqual(patched.route.default_domain_resolver, {
+      server: 'dns-direct',
+      strategy: 'ipv4_only',
+    });
+    assert.equal(patched.experimental.cache_file.enabled, true);
+    assert.equal(patched.experimental.cache_file.store_fakeip, false);
+
+    const remoteSrv = patched.dns.servers.find((s) => s.tag === 'dns-remote');
+    assert.equal(remoteSrv.type, 'https');
+    assert.equal(remoteSrv.server, '8.8.8.8');
+    assert.equal(remoteSrv.detour, '🚀 节点选择');
+    assert.equal(remoteSrv.domain_resolver, 'dns-local');
+
+    const directSrv = patched.dns.servers.find((s) => s.tag === 'dns-direct');
+    assert.equal(directSrv.type, 'https');
+    assert.equal(directSrv.server, '223.5.5.5');
+    assert.equal(directSrv.domain_resolver, 'dns-local');
+
+    // Uses 1.12+ actions only (no 1.14-only evaluate/respond/race)
+    assert.ok(patched.dns.rules.every((r) => !['evaluate', 'respond'].includes(r.action)));
+    const acRuleIdx = patched.dns.rules.findIndex((r) =>
+      Array.isArray(r.rule_set) && r.rule_set.includes('geosite-category-anticensorship')
+    );
+    const cnRuleIdx = patched.dns.rules.findIndex((r) =>
+      Array.isArray(r.rule_set) && r.rule_set.includes('geosite-cn')
+    );
+    assert.ok(acRuleIdx !== -1 && cnRuleIdx !== -1 && acRuleIdx < cnRuleIdx);
+    assert.equal(patched.dns.rules[acRuleIdx].server, 'dns-remote');
+    assert.equal(patched.dns.rules[cnRuleIdx].server, 'dns-direct');
+
+    // Synthesized rule sets use MetaCubeX testingcf mirror
+    const acRs = patched.route.rule_set.find((r) => r.tag === 'geosite-category-anticensorship');
+    assert.ok(acRs.url.includes('testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geosite/category-anticensorship.srs'));
+    assert.equal(acRs.download_detour, '🚀 节点选择');
+
+    // TUN sniff & hijack-dns ensured
+    assert.equal(patched.route.rules[0].action, 'sniff');
+    assert.equal(patched.route.rules[1].action, 'hijack-dns');
+
+    // Does not misclassify unrelated server tags containing "ali" (e.g. alias-remote) as domestic DNS
+    const aliasRemote = {
+      outbounds: [{ type: 'selector', tag: 'PROXY', outbounds: ['DIRECT'] }],
+      dns: {
+        servers: [
+          { tag: 'alias-remote', type: 'https', server: '8.8.8.8', detour: 'PROXY' },
+          { tag: 'dns-direct', type: 'https', server: '223.5.5.5' },
+        ],
+      },
+    };
+    const patchedAlias = JSON.parse(patchSingboxConfig(JSON.stringify(aliasRemote)));
+    assert.equal(patchedAlias.dns.final, 'alias-remote');
+    assert.equal(patchedAlias.route.default_domain_resolver, 'dns-direct');
   });
 
   it('generates valid QR matrix & SVG', () => {

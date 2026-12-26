@@ -739,6 +739,7 @@ if (INIT.qrSvgs && typeof INIT.qrSvgs === 'object') {
 }
 let sizesLoaded = false;
 let sizesLoading = false;
+let checkRunning = false;
 let sizeEpoch = 0;
 let lastStatusSnapshot = null;
 const byteEncoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
@@ -782,6 +783,7 @@ function resetSizes() {
   sizeEpoch += 1;
   sizesLoaded = false;
   sizesLoading = false;
+  checkRunning = false;
   lastStatusSnapshot = null;
   for (const k of ['raw', 'base64', 'clash', 'sing-box']) {
     const el = document.querySelector('[data-size-for="' + k + '"]');
@@ -1394,7 +1396,6 @@ function renderStatusSnapshot({ meta, metaError, probeResults, checkedAt }) {
     tr('checked') + ' · ' + checkedAt.toLocaleTimeString(lang === 'zh' ? 'zh-CN' : 'en-GB');
 }
 
-let checkRunning = false;
 async function checkStatus() {
   if (currentState.startupLocked) {
     renderStartupLockedStatus();
@@ -1522,8 +1523,6 @@ async function checkStatus() {
     })
   );
   if (epoch !== sizeEpoch) {
-    checkRunning = false;
-    recheckBtn.disabled = false;
     return;
   }
   if (probeResults.slice(0, 4).every((r) => r.ok)) {

@@ -413,11 +413,12 @@ export function clearRemoteTextCache(fetchImpl = null) {
  * @param {number} maxBytes
  * @returns {Promise<ArrayBuffer>}
  */
-async function readResponseBufferWithLimit(response, maxBytes) {
+export async function readResponseBufferWithLimit(response, maxBytes) {
+  const limitMb = Math.max(1, Math.round(maxBytes / 1024 / 1024));
   if (!response.body || typeof response.body.getReader !== 'function') {
     const buffer = await response.arrayBuffer();
     if (buffer.byteLength > maxBytes) {
-      throw new Error(`响应体积过大 (${Math.round(buffer.byteLength / 1024 / 1024)}MB，上限 5MB)`);
+      throw new Error(`响应体积过大 (${Math.round(buffer.byteLength / 1024 / 1024)}MB，上限 ${limitMb}MB)`);
     }
     return buffer;
   }
@@ -433,7 +434,7 @@ async function readResponseBufferWithLimit(response, maxBytes) {
       total += value.byteLength;
       if (total > maxBytes) {
         await reader.cancel().catch(() => {});
-        throw new Error(`响应体积过大 (>${Math.round(maxBytes / 1024 / 1024)}MB，上限 5MB)`);
+        throw new Error(`响应体积过大 (>${limitMb}MB，上限 ${limitMb}MB)`);
       }
       chunks.push(value);
     }

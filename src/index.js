@@ -231,6 +231,7 @@ export async function generatePreferredNodes(
     'vmess+ws': 0,
     'ss+ws': 0,
   };
+  const redactedNodeCache = redactionCtx ? new Map() : null;
   const uris = plan.map((item, idx) => {
     const proto = item.node.protocol;
     if (Object.prototype.hasOwnProperty.call(outputProtocolCounts, proto)) {
@@ -238,7 +239,11 @@ export async function generatePreferredNodes(
     }
     const customDomain = domainPool.length > 0 ? domainPool[idx] : null;
     if (redactionCtx) {
-      const redactedNode = redactNode(item.node, redactionCtx);
+      let redactedNode = redactedNodeCache.get(item.node);
+      if (!redactedNode) {
+        redactedNode = redactNode(item.node, redactionCtx);
+        redactedNodeCache.set(item.node, redactedNode);
+      }
       const redactedDomain = customDomain
         ? redactionCtx.domainToPlaceholder.get(customDomain) || customDomain
         : null;

@@ -2,7 +2,7 @@
 
 ## 项目与边界
 
-- 项目正式名称为 **Argo-Hub**，简称 **AGH**，当前版本 **v2026.12.22.01**（版本号统一采用日期格式 `vYYYY.MM.DD.NN`，同日发布按 `01`、`02` 递增；`package.json` 记为 `YYYY.MM.DD.NN`）。面向 Cloudflare Workers 与 Cloudflare Pages，为 Argo-Xray (AGX) 与 Argo-Singbox (AGS) 提供优选节点订阅生成与管理面板。
+- 项目正式名称为 **Argo-Hub**，简称 **AGH**，当前版本 **v2026.12.26.01**（版本号统一采用日期格式 `vYYYY.MM.DD.NN`，同日发布按 `01`、`02` 递增；`package.json` 记为 `YYYY.MM.DD.NN`）。面向 Cloudflare Workers 与 Cloudflare Pages，为 Argo-Xray (AGX) 与 Argo-Singbox (AGS) 提供优选节点订阅生成与管理面板。
 - 运行入口：`src/index.js`（Workers）与 `functions/[[path]].js`（Pages Catch-all Adapter）。单文件构建产物为 `dist/_worker.js`，由零依赖脚本 `build.mjs` 生成。
 - 源码模块：`src/assets.js`、`src/config.js`、`src/ip-parser.js`、`src/allocator.js`、`src/protocols.js`、`src/subconverter.js`、`src/qrcode.js`、`src/ui.js`、`src/index.js`。
   - 新增源码模块时必须同步加入 `build.mjs` 的 `MODULES` 列表。
@@ -28,9 +28,10 @@
 - 保留 5 种协议的无损字段替换：`vless+ws`、`vless+xhttp`、`trojan+ws`、`vmess+ws`、`ss+ws`（`v2ray-plugin` 中同时更新 `host` 与 `servername`）。
 - 保留 `M >= N` / `M < N` 优选均分规则（严格**按优选 IP 列表顺序**分配，与 `edgetunnel` 保持一致；按原节点顺序分组与 `-01` / `-02` 递增编号），以及基于 Fisher-Yates 的均匀随机自定义 Host/SNI 分配池（任意两域名计数差 ≤ 1）。
 - `SUB_CONVERTER_BACKEND` 须经 `/version` 探测可用性；留空时并行探测 `https://api.v1.mk` 与 `https://url.v1.mk` 并选延迟更低者；自定义后端失败时自动回退兜底；`/api/meta`、`/api/check-backend` 与 `Status` 须展示实际生效后端与兜底状态。
-- 转换请求默认启用 `udp=true`、`expand=true`、`redact=1`：
-  - **Clash**：拦截 HTTP 200 HTML/无效 YAML，去除可选 BOM，仅将行首 `mode: Rule` 规范化为 `mode: rule`（兼容 CRLF），缺失 `dns:` 段时注入基础 DNS 配置。
-  - **Sing-Box**：`/sing-box` 回调自动排除不支持的 `vless+xhttp`（纯 xhttp 源返回 `HTTP 400`）；策略组不兼容时自动从当前规则模板回退至 `ACL4SSR_Online_Mini.ini` 重试；热补丁迁移旧版 `geoip`/`geosite`/TUN/DNS 至 1.12+ 规范，DNS IP 替换（`1.1.1.1`/`1.0.0.1` → `8.8.8.8`/`8.8.4.4`）仅限 `dns.servers` 内。
+- 转换请求默认启用 `udp=true`、`expand=true`、`redact=1`，响应体通过 `readResponseBufferWithLimit` 流式限制 ≤ 10MB（防止异常后端返回超大内容导致 OOM）：
+  - **Clash**：拦截 HTTP 200 HTML/无效 YAML，去除可选 BOM，仅将行首 `mode: Rule` 规范化为 `mode: rule`（兼容 CRLF）；参考 `Mihomo-Bypass-China/base-mihomo.yaml` 在缺失或为旧版国内优先泄露 `dns:` 时注入防泄露 `dns:` 配置（`fake-ip`、`respect-rules: true`、`proxy-server-nameserver`、`direct-nameserver`、经实际主代理组的远程 DoH `nameserver`、`nameserver-policy` 与 `ipv6: false`），缺失时按顶层键逐项补齐 `ipv6: false`、`profile`（`store-fake-ip: false`）、`geodata-mode`/`geo-auto-update`/`geo-update-interval`/`geox-url`（避免重复键）与 `sniffer`，并为 `rules:` 中缺失的 `GEOIP`/`IP-CIDR`/`IP-CIDR6` 补齐 `,no-resolve`。
+  - **Sing-Box**：`/sing-box` 回调自动排除不支持的 `vless+xhttp`（纯 xhttp 源返回 `HTTP 400`）；策略组不兼容时自动从当前规则模板回退至 `ACL4SSR_Online_Mini.ini` 重试；热补丁迁移旧版 `geoip`/`geosite`/TUN/DNS 至 1.12+ 规范，DNS IP 替换（`1.1.1.1`/`1.0.0.1` → `8.8.8.8`/`8.8.4.4`）仅限 `dns.servers` 内；参考 Throne / v2rayN 绕过大陆逻辑在缺失 `dns.servers` 时合成兼容 1.12+ 的白名单分流 DNS（`dns-remote`/`dns-direct`/`dns-local`、`localhost` 预定义、`category-anticensorship` 前置、`geosite-cn`/`geosite-geolocation-cn` 直连、`final: 'dns-remote'`、`strategy: 'ipv4_only'`、`route.default_domain_resolver` 与 MetaCubeX `testingcf.jsdelivr.net` `.srs` 规则集），避免使用仅 1.14+ 支持的 `evaluate`/`respond`/`race`；在已迁移配置上自动补齐缺失的 `route.default_domain_resolver`/`dns.final`/`dns.strategy` 及 TUN `sniff`/`hijack-dns` 规则。
+  - Clash 与 Sing-Box 复用 `pickPrimaryProxyGroup` 统一主代理组选择优先级，Sing-Box 复用 `addRuleSet` 统一规则集添加逻辑。
 - 转换后端全部失败（`调用订阅转换后端全部失败`）时订阅路由必须返回 `HTTP 502`，不得误判为 `400` 参数校验错误。
 - `/auto` 须内置 Subconverter 防回环检测（`User-Agent` 及 `subconverter-*` 请求头），避免递归转换。
 - 顶栏品牌图标点击时清除 hash 并整页刷新回归默认页（已解锁回归 `Subs`，待配置回归 `Status`；启动锁定态禁用）。
