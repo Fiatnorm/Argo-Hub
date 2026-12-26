@@ -609,8 +609,29 @@ describe('Subconverter probe, fallback & QR generator', () => {
     assert.ok(patched.includes('  ipv6: false'));
     assert.ok(patched.includes('  use-hosts: false'));
     assert.ok(patched.includes('enhanced-mode: fake-ip'));
+    assert.ok(patched.includes('fake-ip-range: 198.18.0.0/15'));
     assert.ok(!patched.includes('fake-ip-range6:'));
+    assert.ok(patched.includes('"ntp.*.com"'));
+    assert.ok(patched.includes('"+.stun.*.*"'));
+    assert.ok(patched.includes('"+.stun.*.*.*"'));
+    assert.ok(patched.includes('"+.stun.*.*.*.*"'));
     assert.ok(patched.includes('respect-rules: true'));
+    assert.ok(patched.includes('default-nameserver:\n    - 223.5.5.5\n    - 1.12.12.12'));
+    // Section order matches ACL4SSR_BypassCN_Base.yaml
+    const idxProfile = patched.indexOf('\nprofile:\n');
+    const idxGeodata = patched.indexOf('\ngeodata-mode:');
+    const idxSniffer = patched.indexOf('\nsniffer:\n');
+    const idxTun = patched.indexOf('\ntun:\n');
+    const idxDns = patched.indexOf('\ndns:\n');
+    const idxProxies = patched.indexOf('\nproxies:\n');
+    assert.ok(
+      idxProfile > 0 &&
+        idxGeodata > idxProfile &&
+        idxSniffer > idxGeodata &&
+        idxTun > idxSniffer &&
+        idxDns > idxTun &&
+        idxProxies > idxDns
+    );
     assert.ok(patched.includes('direct-nameserver-follow-policy: true'));
     assert.ok(patched.includes('proxy-server-nameserver:'));
     assert.ok(patched.includes('direct-nameserver:'));
@@ -760,10 +781,38 @@ describe('Subconverter probe, fallback & QR generator', () => {
     assert.ok(noGroup.includes('- "https://8.8.8.8/dns-query"'));
     assert.ok(!noGroup.includes('#🚀 节点选择'));
 
-    // Avoids duplicating geodata-mode when already present without geox-url, and is idempotent
+    // Avoids duplicating geodata-mode when already present without geox-url, and completes missing keys when geox-url exists
     const withGeodataOnly = patchClashConfig('geodata-mode: true\nproxies:\n  - name: n1\n');
     assert.equal((withGeodataOnly.match(/^geodata-mode\s*:/gm) || []).length, 1);
     assert.equal((withGeodataOnly.match(/^geox-url\s*:/gm) || []).length, 1);
+    const withGeoxOnly = patchClashConfig('geox-url:\n  geoip: https://example.com/geoip.dat\nproxies:\n  - name: n1\n');
+    assert.equal((withGeoxOnly.match(/^geodata-mode\s*:/gm) || []).length, 1);
+    assert.equal((withGeoxOnly.match(/^geo-auto-update\s*:/gm) || []).length, 1);
+    assert.equal((withGeoxOnly.match(/^geo-update-interval\s*:/gm) || []).length, 1);
+    assert.equal((withGeoxOnly.match(/^geox-url\s*:/gm) || []).length, 1);
+    // Handles single-line flow sections & quoted IP rules without duplicates
+    const flowAndQuoted = [
+      'profile: { store-selected: true }',
+      'sniffer: { enable: true }',
+      'tun: { enable: false }',
+      'dns: { enable: true, nameserver: [223.5.5.5] }',
+      'proxies:',
+      '  - { name: "n1", server: "104.16.1.1", port: 443 }',
+      'proxy-groups:',
+      '  - { name: "🚀 手动切换", type: select, proxies: [n1] }',
+      'rules:',
+      "  - 'GEOIP,CN,DIRECT'",
+      '  - "IP-CIDR,10.0.0.0/8,DIRECT"',
+    ].join('\n');
+    const fixedFlow = patchClashConfig(flowAndQuoted);
+    assert.equal((fixedFlow.match(/^profile\s*:/gm) || []).length, 1);
+    assert.equal((fixedFlow.match(/^sniffer\s*:/gm) || []).length, 1);
+    assert.equal((fixedFlow.match(/^tun\s*:/gm) || []).length, 1);
+    assert.equal((fixedFlow.match(/^dns\s*:/gm) || []).length, 1);
+    assert.ok(fixedFlow.includes('"https://8.8.8.8/dns-query#🚀 手动切换"'));
+    assert.ok(fixedFlow.includes("'GEOIP,CN,DIRECT,no-resolve'"));
+    assert.ok(fixedFlow.includes('"IP-CIDR,10.0.0.0/8,DIRECT,no-resolve"'));
+    assert.equal(patchClashConfig(fixedFlow), fixedFlow);
     assert.equal(patchClashConfig(patched), patched);
 
     // Existing custom dns: block (enable: false) must not be duplicated or overwritten; inline "mode: Rule" untouched
@@ -1113,8 +1162,28 @@ describe('Subconverter probe, fallback & QR generator', () => {
     assert.equal(fakeipSrv.inet4_range, '198.18.0.0/15');
     assert.equal(fakeipSrv.inet6_range, undefined);
 
-    // Uses 1.12+ actions only (no 1.14-only evaluate/respond/race)
+    // Uses 1.12+ actions only (no 1.14-only evaluate/respond/race) and never mixes rule_set with domain matchers
     assert.ok(patched.dns.rules.every((r) => !['evaluate', 'respond', 'race'].includes(r.action)));
+    assert.ok(
+      patched.dns.rules.every((r) => !(r.rule_set && (r.domain || r.domain_suffix || r.domain_regex)))
+    );
+    // Top-level key order follows ACL4SSR_BypassCN_Base.yaml reading order
+    assert.deepEqual(Object.keys(patched), ['experimental', 'inbounds', 'dns', 'outbounds', 'route']);
+    // Private, connectivity-check/NTP, and STUN bypass FakeIP safely (STUN via dns-remote to avoid leak)
+    const privateRsRule = patched.dns.rules.find(
+      (r) => Array.isArray(r.rule_set) && r.rule_set.includes('geosite-private')
+    );
+    assert.equal(privateRsRule?.server, 'dns-local');
+    const connRsRule = patched.dns.rules.find(
+      (r) => Array.isArray(r.rule_set) && r.rule_set.includes('geosite-connectivity-check')
+    );
+    assert.equal(connRsRule?.server, 'dns-direct');
+    const stunRule = patched.dns.rules.find(
+      (r) => Array.isArray(r.domain_regex) && r.domain_regex.some((re) => re.includes('stun'))
+    );
+    assert.equal(stunRule?.server, 'dns-remote');
+    assert.ok(patched.route.rule_set.some((r) => r.tag === 'geosite-private'));
+    assert.ok(patched.route.rule_set.some((r) => r.tag === 'geosite-connectivity-check'));
     const aaaaIdx = patched.dns.rules.findIndex(
       (r) => r.action === 'predefined' && Array.isArray(r.query_type) && r.query_type.includes('AAAA') && !r.domain
     );

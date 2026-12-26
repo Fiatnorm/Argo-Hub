@@ -1,4 +1,4 @@
-# Argo-Hub (AGH) v2026.12.26.04
+# Argo-Hub (AGH) v2026.12.26.05
 name = "argo-hub"
 main = "src/index.js"
 compatibility_date = "2025-11-04"

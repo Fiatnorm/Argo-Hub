@@ -1943,9 +1943,8 @@ const DIRECT_DOH_URLS = Object.freeze([
   'https://1.12.12.12/dns-query',
   'https://223.5.5.5/dns-query',
 ]);
-const DIRECT_DNS_IPS = Object.freeze(['1.12.12.12', '223.5.5.5']);
-const FAKEIP_RANGE_V4_CLASH = '198.18.0.1/16';
-const FAKEIP_RANGE_V4_SINGBOX = '198.18.0.0/15';
+const FAKEIP_RANGE_V4 = '198.18.0.0/15';
+const DIRECT_DNS_IPS = Object.freeze(['223.5.5.5', '1.12.12.12']);
 const PRIVATE_DOMAIN_SUFFIXES = Object.freeze([
   'lan',
   'local',
@@ -1953,25 +1952,50 @@ const PRIVATE_DOMAIN_SUFFIXES = Object.freeze([
   'localhost',
   'home.arpa',
 ]);
+const CONNECTIVITY_AND_NTP_SUFFIXES = Object.freeze([
+  'msftconnecttest.com',
+  'msftncsi.com',
+  'ntp.org',
+]);
+const NTP_DOMAIN_PATTERNS_CLASH = Object.freeze([
+  'time.*.com',
+  'time.*.gov',
+  'time.*.edu.cn',
+  'ntp.*.com',
+]);
+const STUN_DOMAIN_PATTERNS_CLASH = Object.freeze([
+  '+.stun.*.*',
+  '+.stun.*.*.*',
+  '+.stun.*.*.*.*',
+]);
+const NTP_DOMAIN_REGEXES_SINGBOX = Object.freeze([
+  '^time\\.[^.]+\\.(?:com|gov|edu\\.cn)$',
+  '^ntp\\.[^.]+\\.com$',
+]);
+const STUN_DOMAIN_REGEXES_SINGBOX = Object.freeze([
+  '^(?:.+\\.)?stun\\.[^.]+\\.[^.]+(?:\\.[^.]+){0,2}$',
+]);
 const GOOGLE_CN_DOMAIN_SUFFIXES = Object.freeze([
   'services.googleapis.cn',
   'xn--ngstr-lra8j.com',
 ]);
+// Aligned with ACL4SSR-BypassCN/config/ACL4SSR_BypassCN_Base.yaml
 const CLASH_FAKEIP_FILTER = Object.freeze([
-  '*.lan',
-  '*.local',
-  '*.localdomain',
-  '*.localhost',
-  '*.home.arpa',
   'localhost',
-  '+.msftconnecttest.com',
-  '+.msftncsi.com',
-  '+.ntp.org',
-  'time.*.com',
-  'time.*.gov',
-  'time.*.edu.cn',
+  ...PRIVATE_DOMAIN_SUFFIXES.map((s) => `*.${s}`),
   'geosite:private',
   'geosite:connectivity-check',
+  ...CONNECTIVITY_AND_NTP_SUFFIXES.map((s) => `+.${s}`),
+  ...NTP_DOMAIN_PATTERNS_CLASH,
+  ...STUN_DOMAIN_PATTERNS_CLASH,
+]);
+const SINGBOX_TOP_LEVEL_ORDER = Object.freeze([
+  'log',
+  'experimental',
+  'inbounds',
+  'dns',
+  'outbounds',
+  'route',
 ]);
 
 /**
@@ -1988,7 +2012,7 @@ function pickPrimaryProxyGroup(candidates) {
 
   const selectors = candidates.filter((g) => g.isSelect && !PROXY_GROUP_EXCLUDE_RE.test(g.name));
 
-  const cnSelect = selectors.find((g) => /节点选择|代理选择|国外流量/.test(g.name));
+  const cnSelect = selectors.find((g) => /节点选择|代理选择|手动选择|手动切换|节点切换|国外流量/.test(g.name));
   if (cnSelect) return cnSelect.name;
 
   const enSelect = selectors.find((g) => /^(?:proxy|proxies|select)$/i.test(g.name));
@@ -2402,7 +2426,7 @@ async function buildSubconverterUrl({
   const query = new URLSearchParams({
     target,
     url: sourceUrl,
-    config: configOverride || config.subConverterConfig,
+    config: configOverride || config.subConverterConfig || DEFAULTS.SUB_CONVERTER_CONFIG,
     emoji: 'true',
     udp: 'true',
     list: 'false',
@@ -2418,17 +2442,33 @@ async function buildSubconverterUrl({
 }
 
 /**
+ * Check whether a top-level YAML key exists at column 0 (block, scalar, or inline flow style).
+ * @param {string[]} lines
+ * @param {string} key
+ * @returns {boolean}
+ */
+function hasYamlTopLevelKey(lines, key) {
+  const re = new RegExp(`^${key}\\s*:`);
+  return lines.some((line) => re.test(line));
+}
+
+/**
  * Extract the top-level YAML block range `[startIdx, endIdx)` for a given key (e.g. `dns`, `proxy-groups`, `rules`).
+ * Supports both indented block sections and single-line flow mappings (`dns: { ... }`).
  * Returns `null` if the key does not exist at column 0.
  * @param {string[]} lines
  * @param {string} key
  * @returns {{ startIdx: number, endIdx: number } | null}
  */
 function findYamlTopLevelSection(lines, key) {
-  const headerRe = new RegExp(`^${key}:\\s*(?:#.*)?$`);
+  const blockRe = new RegExp(`^${key}:\\s*(?:#.*)?$`);
+  const flowRe = new RegExp(`^${key}:\\s*\\{.*\\}\\s*(?:#.*)?$`);
   let startIdx = -1;
   for (let i = 0; i < lines.length; i++) {
-    if (headerRe.test(lines[i])) {
+    if (flowRe.test(lines[i])) {
+      return { startIdx: i, endIdx: i + 1 };
+    }
+    if (blockRe.test(lines[i])) {
       startIdx = i;
       break;
     }
@@ -2630,28 +2670,31 @@ function hasClashIpv6ProxyServer(lines) {
  */
 function shouldReplaceClashDnsBlock(dnsSectionText) {
   const lower = String(dnsSectionText || '').toLowerCase();
-  if (/^\s*enable:\s*false\b/m.test(lower)) return false;
+  if (/(?:^|[{,\s])enable\s*:\s*false\b/m.test(lower)) return false;
 
-  if (/^\s*fallback(?:-filter)?\s*:/m.test(lower)) {
+  if (/(?:^|[{,\s])fallback(?:-filter)?\s*:/m.test(lower)) {
     return true;
   }
-  if (/^\s*ipv6\s*:\s*true\b/m.test(lower) || /^\s*fake-ip-range6\s*:/m.test(lower)) {
+  if (
+    /(?:^|[{,\s])ipv6\s*:\s*true\b/m.test(lower) ||
+    /(?:^|[{,\s])fake-ip-range6\s*:/m.test(lower)
+  ) {
     return true;
   }
 
   const domesticDnsRe =
     /(sm2\.doh\.pub|doh\.pub|dns\.alidns\.com|alidns\.com|223\.5\.5\.5|223\.6\.6\.6|119\.29\.29\.29|114\.114\.114\.114|1\.12\.12\.12)/;
   const nameserverMatch = lower.match(
-    /^\s*nameserver\s*:\s*([\s\S]*?)(?=^\s{0,2}[a-z0-9_-]+\s*:|$)/m
+    /(?:^|[{,\s])nameserver\s*:\s*(\[[^\]]*\]|[\s\S]*?)(?=^\s{0,2}[a-z0-9_-]+\s*:|$)/m
   );
   if (nameserverMatch && domesticDnsRe.test(nameserverMatch[1])) {
     return true;
   }
 
-  if (!/^\s*enhanced-mode\s*:\s*fake-ip\b/m.test(lower)) return true;
-  if (!/^\s*respect-rules\s*:\s*true\b/m.test(lower)) return true;
-  if (!/^\s*proxy-server-nameserver\s*:/m.test(lower)) return true;
-  if (!/^\s*direct-nameserver\s*:/m.test(lower)) return true;
+  if (!/(?:^|[{,\s])enhanced-mode\s*:\s*fake-ip\b/m.test(lower)) return true;
+  if (!/(?:^|[{,\s])respect-rules\s*:\s*true\b/m.test(lower)) return true;
+  if (!/(?:^|[{,\s])proxy-server-nameserver\s*:/m.test(lower)) return true;
+  if (!/(?:^|[{,\s])direct-nameserver\s*:/m.test(lower)) return true;
 
   return false;
 }
@@ -2660,7 +2703,7 @@ const CLASH_BASE_OVERRIDE_KEY_RE =
   /^(?:mixed-port|port|socks-port|allow-lan|bind-address|mode|log-level|ipv6|unified-delay|tcp-concurrent|find-process-mode|global-client-fingerprint|external-controller|secret)\s*:/;
 
 /**
- * Build top-level Mihomo base options aligned with `Mihomo-Bypass-China/base-mihomo.yaml`.
+ * Build top-level Mihomo base options aligned with `ACL4SSR-BypassCN/config/ACL4SSR_BypassCN_Base.yaml`.
  * Sets `ipv6: true` only when proxy nodes contain literal IPv6 server addresses;
  * DNS & FakeIP always disable IPv6 separately to prevent AAAA leaks.
  * @param {string} eol
@@ -2684,7 +2727,7 @@ function buildClashBaseOptionsBlock(eol = '\n', { enableCoreIpv6 = false } = {})
 }
 
 /**
- * Build Mihomo `tun:` template block aligned with `Mihomo-Bypass-China/base-mihomo.yaml`
+ * Build Mihomo `tun:` template block aligned with `ACL4SSR-BypassCN/config/ACL4SSR_BypassCN_Base.yaml`
  * (disabled by default; enable on demand).
  * @param {string} eol
  */
@@ -2753,7 +2796,7 @@ function buildClashAntiLeakDnsBlock(proxyGroup, eol = '\n') {
     '  ipv6: false',
     '  use-hosts: false',
     '  enhanced-mode: fake-ip',
-    `  fake-ip-range: ${FAKEIP_RANGE_V4_CLASH}`,
+    `  fake-ip-range: ${FAKEIP_RANGE_V4}`,
     '  fake-ip-filter-mode: blacklist',
     '  fake-ip-filter:',
     ...CLASH_FAKEIP_FILTER.map((item) => `    - "${item}"`),
@@ -2782,7 +2825,7 @@ function buildClashAntiLeakDnsBlock(proxyGroup, eol = '\n') {
 }
 
 /**
- * Build Mihomo `sniffer:` block aligned with `Mihomo-Bypass-China/base-mihomo.yaml`.
+ * Build Mihomo `sniffer:` block aligned with `ACL4SSR-BypassCN/config/ACL4SSR_BypassCN_Base.yaml`.
  * @param {string} eol
  */
 function buildClashSnifferBlock(eol = '\n') {
@@ -2808,7 +2851,7 @@ function buildClashSnifferBlock(eol = '\n') {
 }
 
 /**
- * Build Mihomo `profile:` block aligned with `Mihomo-Bypass-China/base-mihomo.yaml`.
+ * Build Mihomo `profile:` block aligned with `ACL4SSR-BypassCN/config/ACL4SSR_BypassCN_Base.yaml`.
  * @param {string} eol
  */
 function buildClashProfileBlock(eol = '\n') {
@@ -2820,34 +2863,39 @@ function buildClashProfileBlock(eol = '\n') {
 }
 
 /**
- * Build Mihomo `geodata-mode` & `geox-url` block aligned with `Mihomo-Bypass-China/base-mihomo.yaml`
- * so `geosite:*` DNS policies work reliably via `testingcf.jsdelivr.net`.
+ * Build missing Mihomo `geodata-mode` & `geox-url` fields aligned with
+ * `ACL4SSR-BypassCN/config/ACL4SSR_BypassCN_Base.yaml` so `geosite:*` DNS policies
+ * work reliably via `testingcf.jsdelivr.net`.
+ * @param {string[]} lines
  * @param {string} eol
  */
-function buildClashGeoxBlock(clashYaml, eol = '\n') {
-  const lines = [];
-  if (!/^geodata-mode\s*:/m.test(clashYaml)) {
-    lines.push('geodata-mode: true');
+function buildClashGeoxBlock(lines, eol = '\n') {
+  const out = [];
+  if (!hasYamlTopLevelKey(lines, 'geodata-mode')) {
+    out.push('geodata-mode: true');
   }
-  if (!/^geo-auto-update\s*:/m.test(clashYaml)) {
-    lines.push('geo-auto-update: true');
+  if (!hasYamlTopLevelKey(lines, 'geo-auto-update')) {
+    out.push('geo-auto-update: true');
   }
-  if (!/^geo-update-interval\s*:/m.test(clashYaml)) {
-    lines.push('geo-update-interval: 24');
+  if (!hasYamlTopLevelKey(lines, 'geo-update-interval')) {
+    out.push('geo-update-interval: 24');
   }
-  lines.push(
-    'geox-url:',
-    '  geoip: https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.dat',
-    '  geosite: https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geosite.dat',
-    '  mmdb: https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/country.mmdb',
-    '  asn: https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/GeoLite2-ASN.mmdb'
-  );
-  return lines.join(eol);
+  if (!hasYamlTopLevelKey(lines, 'geox-url')) {
+    out.push(
+      'geox-url:',
+      '  geoip: https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.dat',
+      '  geosite: https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geosite.dat',
+      '  mmdb: https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/country.mmdb',
+      '  asn: https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/GeoLite2-ASN.mmdb'
+    );
+  }
+  return out.join(eol);
 }
 
 /**
  * Ensure `GEOIP` / `IP-CIDR` / `IP-CIDR6` / `IP-ASN` rules inside the top-level `rules:` block
  * carry `,no-resolve` so domain routing stays AsIs without premature local DNS resolution leaks.
+ * Supports both unquoted and quoted YAML rule strings.
  * @param {string[]} lines
  */
 function ensureClashIpRulesNoResolve(lines) {
@@ -2855,30 +2903,33 @@ function ensureClashIpRulesNoResolve(lines) {
   if (!section) return;
   for (let i = section.startIdx + 1; i < section.endIdx; i++) {
     const line = lines[i];
-    if (!/^\s*-\s*(?:GEOIP|IP-CIDR|IP-CIDR6|IP-ASN)\s*,/i.test(line)) continue;
+    if (!/^\s*-\s*["']?(?:GEOIP|IP-CIDR|IP-CIDR6|IP-ASN)\s*,/i.test(line)) continue;
     if (/,\s*no-resolve\b/i.test(line)) continue;
     const match = line.match(
-      /^(\s*-\s*(?:GEOIP|IP-CIDR|IP-CIDR6|IP-ASN)\s*,[^,#\r\n]+,[^,#\r\n]+?)(\s*(?:#.*)?)$/i
+      /^(\s*-\s*)(["']?)((?:GEOIP|IP-CIDR|IP-CIDR6|IP-ASN)\s*,[^,#'"\r\n]+,[^,#'"\r\n]+?)\2(\s*(?:#.*)?)$/i
     );
     if (match) {
-      lines[i] = `${match[1]},no-resolve${match[2]}`;
+      lines[i] = `${match[1]}${match[2]}${match[3]},no-resolve${match[2]}${match[4]}`;
     }
   }
 }
 
 /**
- * Patch Clash / Mihomo YAML output from subconverter (aligned with `Mihomo-Bypass-China/base-mihomo.yaml`):
- * - Strips optional BOM and normalizes top-level base options (`mixed-port: 7890`, `allow-lan: false`,
- *   `mode: rule`, `log-level: info`, `ipv6` auto-detected from proxy literal addresses, `unified-delay: true`,
- *   `tcp-concurrent: true`, `find-process-mode: strict`, `global-client-fingerprint: chrome`,
- *   `external-controller`, `secret`), removing conflicting legacy `port:` / `socks-port:` / `bind-address:` lines
- * - Injects `profile:` (`store-fake-ip: false`), `geodata-mode`/`geo-auto-update`/`geo-update-interval`/
- *   `geox-url` (without duplicating existing keys), `sniffer:`, and `tun:` (`enable: false`) when missing
- * - Injects anti-DNS-leak `dns:` block (`fake-ip`, `use-hosts: false`, `ipv6: false`, no `fake-ip-range6`,
- *   `respect-rules: true`, `proxy-server-nameserver`, `direct-nameserver-follow-policy: true`,
- *   `direct-nameserver`, remote DoH `8.8.8.8`/`1.1.1.1` via detected proxy selector, `nameserver-policy`,
- *   no legacy `fallback:`) when missing or when existing `dns:` is legacy/leaky/incomplete; respects `enable: false`
- * - Appends `,no-resolve` to `GEOIP` / `IP-CIDR` / `IP-CIDR6` / `IP-ASN` rules missing it
+ * Patch Clash / Mihomo YAML output from subconverter following the exact section order of
+ * `ACL4SSR-BypassCN/config/ACL4SSR_BypassCN_Base.yaml`:
+ * 1. Base options (`mixed-port: 7890`, `allow-lan: false`, `mode: rule`, `log-level: info`,
+ *    `ipv6` auto-detected from proxy literal addresses, `unified-delay: true`, `tcp-concurrent: true`,
+ *    `find-process-mode: strict`, `global-client-fingerprint: chrome`, `external-controller`, `secret`)
+ *    and `profile:` (`store-selected: true`, `store-fake-ip: false`)
+ * 2. `geodata-mode` / `geo-auto-update` / `geo-update-interval` / `geox-url` (only missing keys)
+ * 3. `sniffer:`
+ * 4. `tun:` (`enable: false` safe default)
+ * 5. Anti-DNS-leak `dns:` block (`fake-ip` `198.18.0.0/15`, `use-hosts: false`, `ipv6: false`,
+ *    no `fake-ip-range6`, `fake-ip-filter` incl. NTP/STUN, `respect-rules: true`,
+ *    `default-nameserver`, `proxy-server-nameserver`, `direct-nameserver-follow-policy: true`,
+ *    `direct-nameserver`, remote DoH `8.8.8.8`/`1.1.1.1` via detected proxy selector, `nameserver-policy`)
+ * 6. Existing subconverter body (`proxies:`, `proxy-groups:`, `rules:`, etc.) with `,no-resolve`
+ *    appended to `GEOIP` / `IP-CIDR` / `IP-CIDR6` / `IP-ASN` rules missing it
  *
  * Intentionally omits EdgeTunnel-specific per-UUID `ech-opts` / `grpc-user-agent`
  * node mutations so AGH preserves original node parameters verbatim.
@@ -2925,16 +2976,17 @@ function patchClashConfig(rawYaml) {
   clashYaml = remainingLines.join(eol);
 
   const headerBlocks = [buildClashBaseOptionsBlock(eol, { enableCoreIpv6 })];
-  if (!findYamlTopLevelSection(remainingLines, 'profile')) {
+  if (!hasYamlTopLevelKey(remainingLines, 'profile')) {
     headerBlocks.push(buildClashProfileBlock(eol));
   }
-  if (!findYamlTopLevelSection(remainingLines, 'geox-url')) {
-    headerBlocks.push(buildClashGeoxBlock(clashYaml, eol));
+  const geoxBlock = buildClashGeoxBlock(remainingLines, eol);
+  if (geoxBlock) {
+    headerBlocks.push(geoxBlock);
   }
-  if (!findYamlTopLevelSection(remainingLines, 'sniffer')) {
+  if (!hasYamlTopLevelKey(remainingLines, 'sniffer')) {
     headerBlocks.push(buildClashSnifferBlock(eol));
   }
-  if (!findYamlTopLevelSection(remainingLines, 'tun')) {
+  if (!hasYamlTopLevelKey(remainingLines, 'tun')) {
     headerBlocks.push(buildClashTunBlock(eol));
   }
   if (!dnsSection || replacedDns) {
@@ -3089,14 +3141,47 @@ function isRemoteSingboxDnsServer(server) {
 }
 
 /**
- * Build standardized anti-DNS-leak Sing-Box 1.12+ DNS config with FakeIP enabled,
- * IPv6 disabled across remote/direct/FakeIP, IP-literal DoH (no bootstrap resolver),
- * and AsIs domain handling (no eager route-level resolve).
- * Avoids 1.14-only `evaluate`/`respond`/`race` actions for broad 1.12/1.13/1.14 compatibility.
+ * Reorder top-level Sing-Box config keys to follow `ACL4SSR_BypassCN_Base.yaml` reading order
+ * (`log`, `experimental`, `inbounds`, `dns`, `outbounds`, `route`), preserving any extra keys.
+ * @param {Record<string, any>} config
+ * @returns {Record<string, any>}
+ */
+function orderSingboxTopLevelKeys(config) {
+  const ordered = {};
+  for (const key of SINGBOX_TOP_LEVEL_ORDER) {
+    if (Object.prototype.hasOwnProperty.call(config, key)) {
+      ordered[key] = config[key];
+    }
+  }
+  for (const key of Object.keys(config)) {
+    if (!Object.prototype.hasOwnProperty.call(ordered, key)) {
+      ordered[key] = config[key];
+    }
+  }
+  return ordered;
+}
+
+/**
+ * Build standardized anti-DNS-leak Sing-Box 1.12+ DNS config aligned with
+ * `ACL4SSR-BypassCN/config/ACL4SSR_BypassCN_Base.yaml`:
+ * - FakeIP enabled (`198.18.0.0/15`, no `inet6_range`), IPv6 disabled (`strategy: 'ipv4_only'`,
+ *   `AAAA` predefined empty `NOERROR`)
+ * - IP-literal DoH (no bootstrap resolver): remote `8.8.8.8` + `1.1.1.1` via proxy group,
+ *   direct `1.12.12.12` + `223.5.5.5`, local for private domains / `geosite-private`
+ * - Bypasses FakeIP for `geosite-connectivity-check` & NTP (via `dns-direct`) and STUN
+ *   (via `dns-remote`, avoiding WebRTC/STUN domestic DNS leaks)
+ * - Keeps `rule_set` in separate rules from `domain_suffix`/`domain_regex` (Sing-Box AND semantics)
+ * - Avoids 1.14-only `evaluate`/`respond`/`race` actions for broad 1.12/1.13/1.14 compatibility
  * @param {string | null} proxyGroupTag
  * @param {(type: string, code: string, opts?: { defaultDetour?: string | null }) => string | null} addRuleSet
  */
 function buildSingboxAntiLeakDns(proxyGroupTag, addRuleSet) {
+  const privateTag = addRuleSet('geosite', 'private', {
+    defaultDetour: proxyGroupTag,
+  });
+  const connectivityTag = addRuleSet('geosite', 'connectivity-check', {
+    defaultDetour: proxyGroupTag,
+  });
   const antiCensorshipTag = addRuleSet('geosite', 'category-anticensorship', {
     defaultDetour: proxyGroupTag,
   });
@@ -3113,7 +3198,7 @@ function buildSingboxAntiLeakDns(proxyGroupTag, addRuleSet) {
     buildSingboxDohServer('dns-direct', DIRECT_DOH_URLS[0]),
     buildSingboxDohServer('dns-direct-ali', DIRECT_DOH_URLS[1]),
     { tag: 'dns-local', type: 'local' },
-    { tag: 'dns-fakeip', type: 'fakeip', inet4_range: FAKEIP_RANGE_V4_SINGBOX },
+    { tag: 'dns-fakeip', type: 'fakeip', inet4_range: FAKEIP_RANGE_V4 },
   ];
 
   const rules = [
@@ -3142,9 +3227,30 @@ function buildSingboxAntiLeakDns(proxyGroupTag, addRuleSet) {
       server: 'dns-local',
     },
     {
+      rule_set: [privateTag],
+      action: 'route',
+      server: 'dns-local',
+    },
+    {
+      rule_set: [connectivityTag],
+      action: 'route',
+      server: 'dns-direct',
+    },
+    {
+      domain_suffix: [...CONNECTIVITY_AND_NTP_SUFFIXES],
+      domain_regex: [...NTP_DOMAIN_REGEXES_SINGBOX],
+      action: 'route',
+      server: 'dns-direct',
+    },
+    {
       clash_mode: 'direct',
       action: 'route',
       server: 'dns-direct',
+    },
+    {
+      domain_regex: [...STUN_DOMAIN_REGEXES_SINGBOX],
+      action: 'route',
+      server: 'dns-remote',
     },
     {
       clash_mode: 'global',
@@ -3769,7 +3875,7 @@ function patchSingboxConfigObject(config) {
       }
     }
 
-    return config;
+    return orderSingboxTopLevelKeys(config);
   } catch {
     return null;
   }
