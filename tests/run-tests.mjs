@@ -587,35 +587,68 @@ describe('Subconverter probe, fallback & QR generator', () => {
       '  - MATCH,🚀 节点选择',
     ].join('\n');
     const patched = patchClashConfig(sample);
-    assert.ok(patched.startsWith('mode: rule\n'));
+    assert.ok(patched.startsWith('mixed-port: 7890\nallow-lan: false\nmode: rule\n'));
     assert.ok(!/^mode:\s*Rule\b/m.test(patched));
+    assert.ok(/^log-level:\s*info$/m.test(patched));
     assert.ok(/^ipv6:\s*false$/m.test(patched));
+    assert.ok(/^unified-delay:\s*true$/m.test(patched));
+    assert.ok(/^tcp-concurrent:\s*true$/m.test(patched));
+    assert.ok(/^find-process-mode:\s*strict$/m.test(patched));
+    assert.ok(/^global-client-fingerprint:\s*chrome$/m.test(patched));
+    assert.ok(/^external-controller:\s*127\.0\.0\.1:9090$/m.test(patched));
+    assert.ok(/^secret:\s*""$/m.test(patched));
     assert.ok(/^profile:\n\s+store-selected:\s*true\n\s+store-fake-ip:\s*false/m.test(patched));
     assert.ok(/^geodata-mode:\s*true$/m.test(patched));
     assert.ok(patched.includes('testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geosite.dat'));
     assert.ok(/^sniffer:\n\s+enable:\s*true/m.test(patched));
+    assert.ok(/^tun:\n\s+enable:\s*false/m.test(patched));
+    assert.ok(patched.includes('route-exclude-address:'));
     assert.ok(/^dns:\n\s+enable:\s*true/m.test(patched));
     assert.ok(patched.includes('enhanced-mode: fake-ip'));
     assert.ok(patched.includes('respect-rules: true'));
+    assert.ok(patched.includes('direct-nameserver-follow-policy: true'));
     assert.ok(patched.includes('proxy-server-nameserver:'));
     assert.ok(patched.includes('direct-nameserver:'));
     assert.ok(patched.includes('"https://8.8.8.8/dns-query#🚀 节点选择"'));
     assert.ok(patched.includes('"https://1.1.1.1/dns-query#🚀 节点选择"'));
     assert.ok(patched.includes('"geosite:category-anticensorship,+.services.googleapis.cn,+.xn--ngstr-lra8j.com":'));
+    assert.ok(patched.includes('"+.lan,+.local,+.localdomain,+.localhost,+.home.arpa,localhost,geosite:private":'));
     assert.ok(patched.includes('"geosite:cn,geosite:geolocation-cn":'));
     assert.ok(patched.includes('- GEOIP,CN,DIRECT,no-resolve'));
     assert.equal((patched.match(/no-resolve/g) || []).length, 2);
 
-    // Replaces legacy leaky domestic-first dns: block automatically
+    // Replaces legacy leaky domestic-first dns: block even when nameserver-policy & proxy-server-nameserver exist
+    // and replaces conflicting port / socks-port / bind-address / allow-lan fields
     const leakyYaml = [
+      'port: 7890',
+      'socks-port: 7891',
+      'allow-lan: true',
+      'bind-address: "*"',
+      'ipv6: false',
       'mode: Rule',
+      'log-level: info',
+      'external-controller: 127.0.0.1:9090',
       'dns:',
       '  enable: true',
       '  nameserver:',
-      '    - https://sm2.doh.pub/dns-query',
-      '    - https://dns.alidns.com/dns-query',
+      '    - 119.29.29.29',
+      '    - 223.5.5.5',
+      '  nameserver-policy:',
+      '    geosite:cn:',
+      '      - 119.29.29.29',
+      '      - 223.5.5.5',
+      '    geosite:geolocation-!cn:',
+      '      - tls://1.0.0.1:853',
+      '      - tls://dns.google:853',
+      '  proxy-server-nameserver:',
+      '    - 119.29.29.29',
+      '    - 223.5.5.5',
       '  fallback:',
-      '    - 8.8.4.4',
+      '    - 8.8.8.8',
+      '    - 1.1.1.1',
+      '  fallback-filter:',
+      '    geoip: true',
+      '    geoip-code: CN',
       'proxies:',
       '  - name: n1',
       'proxy-groups:',
@@ -623,9 +656,17 @@ describe('Subconverter probe, fallback & QR generator', () => {
     ].join('\n');
     const fixedLeaky = patchClashConfig(leakyYaml);
     assert.equal((fixedLeaky.match(/^dns:/gm) || []).length, 1);
-    assert.ok(!fixedLeaky.includes('sm2.doh.pub'));
+    assert.ok(!/^port:/m.test(fixedLeaky));
+    assert.ok(!/^socks-port:/m.test(fixedLeaky));
+    assert.ok(!/^bind-address:/m.test(fixedLeaky));
+    assert.ok(/^mixed-port:\s*7890$/m.test(fixedLeaky));
+    assert.ok(/^allow-lan:\s*false$/m.test(fixedLeaky));
+    assert.ok(!fixedLeaky.includes('119.29.29.29'));
+    assert.ok(!fixedLeaky.includes('fallback-filter:'));
     assert.ok(fixedLeaky.includes('"https://8.8.8.8/dns-query#PROXY"'));
+    assert.ok(fixedLeaky.includes('direct-nameserver-follow-policy: true'));
     assert.ok(fixedLeaky.includes('proxy-server-nameserver:'));
+    assert.equal(patchClashConfig(fixedLeaky), fixedLeaky);
 
     // Without proxy-groups:, omits #GROUP suffix cleanly to avoid dangling references
     const noGroup = patchClashConfig('proxies:\n  - name: n1\n');
@@ -642,9 +683,10 @@ describe('Subconverter probe, fallback & QR generator', () => {
     const withDns = '\uFEFFmode: Rule\r\ndns:\r\n  enable: false\r\nproxies:\r\n  - name: "foo mode: Rule"\r\n';
     const patchedExisting = patchClashConfig(withDns);
     assert.equal((patchedExisting.match(/^dns:/gm) || []).length, 1);
-    assert.ok(patchedExisting.startsWith('mode: rule\r\n'));
+    assert.ok(patchedExisting.includes('\r\nmode: rule\r\n'));
     assert.ok(patchedExisting.includes('name: "foo mode: Rule"'));
     assert.ok(patchedExisting.includes('enable: false'));
+    assert.equal(patchClashConfig(patchedExisting), patchedExisting);
 
     // Quotes & backslashes in subName are sanitized in ASCII filename header
     const hdrs = buildSubscriptionHeaders({

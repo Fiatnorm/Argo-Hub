@@ -2494,23 +2494,87 @@ function detectClashProxyGroupName(yaml) {
 }
 
 /**
- * Determine whether an existing Clash `dns:` section uses the legacy leaky template
- * (domestic default `nameserver` with no `nameserver-policy` and no `proxy-server-nameserver`).
+ * Determine whether an existing Clash `dns:` section uses a legacy/leaky configuration:
+ * - Domestic DNS configured as the default `nameserver:` (even if `nameserver-policy:` or
+ *   `proxy-server-nameserver:` already exist, since unmatched domains still leak domestically)
+ * - Uses `fallback:` without `respect-rules: true`
+ * Respects explicitly disabled DNS (`enable: false`).
  * @param {string} dnsSectionText
  * @returns {boolean}
  */
 function isLeakyLegacyClashDnsBlock(dnsSectionText) {
   const lower = String(dnsSectionText || '').toLowerCase();
   if (/^\s*enable:\s*false\b/m.test(lower)) return false;
-  if (/^\s*nameserver-policy\s*:/m.test(lower)) return false;
-  if (/^\s*proxy-server-nameserver\s*:/m.test(lower)) return false;
 
-  const nameserverMatch = lower.match(/^\s*nameserver\s*:\s*\r?\n([\s\S]*?)(?=^\s{0,2}[a-z0-9_-]+\s*:|$)/m);
-  if (!nameserverMatch) return false;
-  const nsBlock = nameserverMatch[1];
-  return /(sm2\.doh\.pub|doh\.pub|dns\.alidns\.com|alidns\.com|223\.5\.5\.5|119\.29\.29\.29|114\.114\.114\.114|1\.12\.12\.12)/.test(
-    nsBlock
+  const domesticDnsRe =
+    /(sm2\.doh\.pub|doh\.pub|dns\.alidns\.com|alidns\.com|223\.5\.5\.5|223\.6\.6\.6|119\.29\.29\.29|114\.114\.114\.114|1\.12\.12\.12)/;
+  const nameserverMatch = lower.match(
+    /^\s*nameserver\s*:\s*([\s\S]*?)(?=^\s{0,2}[a-z0-9_-]+\s*:|$)/m
   );
+  if (nameserverMatch && domesticDnsRe.test(nameserverMatch[1])) {
+    return true;
+  }
+
+  if (/^\s*fallback\s*:/m.test(lower) && !/^\s*respect-rules\s*:\s*true\b/m.test(lower)) {
+    return true;
+  }
+
+  return false;
+}
+
+const CLASH_BASE_OVERRIDE_KEY_RE =
+  /^(?:mixed-port|port|socks-port|allow-lan|bind-address|mode|log-level|ipv6|unified-delay|tcp-concurrent|find-process-mode|global-client-fingerprint|external-controller|secret)\s*:/;
+
+/**
+ * Build top-level Mihomo base options aligned with `Mihomo-Bypass-China/base-mihomo.yaml`.
+ * @param {string} eol
+ */
+function buildClashBaseOptionsBlock(eol = '\n') {
+  return [
+    'mixed-port: 7890',
+    'allow-lan: false',
+    'mode: rule',
+    'log-level: info',
+    'ipv6: false',
+    'unified-delay: true',
+    'tcp-concurrent: true',
+    'find-process-mode: strict',
+    'global-client-fingerprint: chrome',
+    '',
+    'external-controller: 127.0.0.1:9090',
+    'secret: ""',
+  ].join(eol);
+}
+
+/**
+ * Build Mihomo `tun:` template block aligned with `Mihomo-Bypass-China/base-mihomo.yaml`
+ * (disabled by default; enable on demand).
+ * @param {string} eol
+ */
+function buildClashTunBlock(eol = '\n') {
+  return [
+    'tun:',
+    '  enable: false',
+    '  stack: mixed',
+    '  auto-route: true',
+    '  auto-detect-interface: true',
+    '  strict-route: false',
+    '  mtu: 1500',
+    '  dns-hijack:',
+    '    - "any:53"',
+    '    - "tcp://any:53"',
+    '  route-exclude-address:',
+    '    - 127.0.0.0/8',
+    '    - 255.255.255.255/32',
+    '    - 10.0.0.0/8',
+    '    - 172.16.0.0/12',
+    '    - 192.168.0.0/16',
+    '    - 169.254.0.0/16',
+    '    - 224.0.0.0/4',
+    '    - fc00::/7',
+    '    - fe80::/10',
+    '    - ff00::/8',
+  ].join(eol);
 }
 
 /**
@@ -2563,6 +2627,7 @@ function buildClashAntiLeakDnsBlock(proxyGroup, eol = '\n') {
     '  proxy-server-nameserver:',
     '    - "https://1.12.12.12/dns-query#DIRECT"',
     '    - "https://223.5.5.5/dns-query#DIRECT"',
+    '  direct-nameserver-follow-policy: true',
     '  direct-nameserver:',
     '    - "https://1.12.12.12/dns-query#DIRECT"',
     '    - "https://223.5.5.5/dns-query#DIRECT"',
@@ -2571,7 +2636,7 @@ function buildClashAntiLeakDnsBlock(proxyGroup, eol = '\n') {
     '  nameserver-policy:',
     '    "geosite:category-anticensorship,+.services.googleapis.cn,+.xn--ngstr-lra8j.com":',
     ...policyRemoteLines,
-    '    "+.lan,+.local,+.localdomain,+.localhost,+.home.arpa,localhost":',
+    '    "+.lan,+.local,+.localdomain,+.localhost,+.home.arpa,localhost,geosite:private":',
     '      - system',
     '    "geosite:cn,geosite:geolocation-cn":',
     '      - "https://1.12.12.12/dns-query#DIRECT"',
@@ -2664,12 +2729,17 @@ function ensureClashIpRulesNoResolve(lines) {
 
 /**
  * Patch Clash / Mihomo YAML output from subconverter (aligned with `Mihomo-Bypass-China/base-mihomo.yaml`):
- * - Strips optional BOM and normalizes top-level `mode: Rule` to lowercase `mode: rule`
- * - Injects anti-DNS-leak `dns:` block (`fake-ip`, `respect-rules`, `proxy-server-nameserver`,
- *   `direct-nameserver`, remote DoH `nameserver` via detected proxy selector, `nameserver-policy`,
- *   and `ipv6: false`) when missing, or replaces legacy leaky domestic-first `dns:` blocks
- * - Injects `ipv6: false`, `profile:` (`store-fake-ip: false`), `geodata-mode`/`geox-url`, and
- *   `sniffer:` when missing
+ * - Strips optional BOM and normalizes top-level base options (`mixed-port: 7890`, `allow-lan: false`,
+ *   `mode: rule`, `log-level: info`, `ipv6: false`, `unified-delay: true`, `tcp-concurrent: true`,
+ *   `find-process-mode: strict`, `global-client-fingerprint: chrome`, `external-controller`, `secret`),
+ *   removing conflicting legacy `port:` / `socks-port:` / `bind-address:` lines
+ * - Injects `profile:` (`store-fake-ip: false`), `geodata-mode`/`geo-auto-update`/`geo-update-interval`/
+ *   `geox-url` (without duplicating existing keys), `sniffer:`, and `tun:` (`enable: false`) when missing
+ * - Injects anti-DNS-leak `dns:` block (`fake-ip`, `respect-rules: true`, `proxy-server-nameserver`,
+ *   `direct-nameserver-follow-policy: true`, `direct-nameserver`, remote DoH `nameserver` via detected
+ *   proxy selector, `nameserver-policy`, and `ipv6: false`) when missing or when existing `dns:` is leaky
+ *   (domestic default `nameserver:` even with `nameserver-policy:`/`proxy-server-nameserver:`, or
+ *   `fallback:` without `respect-rules: true`); respects `enable: false`
  * - Appends `,no-resolve` to `GEOIP` / `IP-CIDR` / `IP-CIDR6` rules missing it
  *
  * Intentionally omits EdgeTunnel-specific per-UUID `ech-opts` / `grpc-user-agent`
@@ -2689,46 +2759,51 @@ function patchClashConfig(rawYaml) {
 
   const dnsSection = findYamlTopLevelSection(lines, 'dns');
   const dnsBlock = buildClashAntiLeakDnsBlock(proxyGroup, eol);
+  let replacedDns = false;
   if (dnsSection) {
     const existingDnsText = lines.slice(dnsSection.startIdx, dnsSection.endIdx).join('\n');
     if (isLeakyLegacyClashDnsBlock(existingDnsText)) {
-      lines.splice(dnsSection.startIdx, dnsSection.endIdx - dnsSection.startIdx, ...dnsBlock.split(eol));
+      lines.splice(dnsSection.startIdx, dnsSection.endIdx - dnsSection.startIdx);
+      replacedDns = true;
     }
   }
 
-  clashYaml = lines.join(eol);
-
-  const prepends = [];
-  if (!/^ipv6\s*:/m.test(clashYaml)) {
-    prepends.push('ipv6: false');
+  // Remove existing top-level base scalar keys (plus conflicting port/socks-port/bind-address)
+  // before `proxies:` so aligned base options never collide or duplicate.
+  const proxiesSectionBefore = findYamlTopLevelSection(lines, 'proxies');
+  const headerLimit = proxiesSectionBefore ? proxiesSectionBefore.startIdx : lines.length;
+  const remainingLines = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (i < headerLimit && CLASH_BASE_OVERRIDE_KEY_RE.test(lines[i])) {
+      continue;
+    }
+    remainingLines.push(lines[i]);
   }
+  while (remainingLines.length > 0 && !remainingLines[0].trim()) {
+    remainingLines.shift();
+  }
+
+  clashYaml = remainingLines.join(eol);
+
+  const headerBlocks = [buildClashBaseOptionsBlock(eol)];
   if (!/^profile\s*:/m.test(clashYaml)) {
-    prepends.push(buildClashProfileBlock(eol));
+    headerBlocks.push(buildClashProfileBlock(eol));
   }
   if (!/^geox-url\s*:/m.test(clashYaml)) {
-    prepends.push(buildClashGeoxBlock(clashYaml, eol));
+    headerBlocks.push(buildClashGeoxBlock(clashYaml, eol));
   }
   if (!/^sniffer\s*:/m.test(clashYaml)) {
-    prepends.push(buildClashSnifferBlock(eol));
+    headerBlocks.push(buildClashSnifferBlock(eol));
   }
-  if (!dnsSection) {
-    prepends.push(dnsBlock);
+  if (!/^tun\s*:/m.test(clashYaml)) {
+    headerBlocks.push(buildClashTunBlock(eol));
   }
-
-  if (prepends.length > 0) {
-    const insertText = prepends.join(eol + eol) + eol + eol;
-    const outLines = clashYaml.split(/\r?\n/);
-    const proxiesSection = findYamlTopLevelSection(outLines, 'proxies');
-    if (proxiesSection && proxiesSection.startIdx > 0) {
-      const before = outLines.slice(0, proxiesSection.startIdx).join(eol);
-      const after = outLines.slice(proxiesSection.startIdx).join(eol);
-      const sep = before.endsWith(eol) ? '' : eol + eol;
-      clashYaml = `${before}${sep}${insertText}${after}`;
-    } else {
-      clashYaml = `${insertText}${clashYaml}`;
-    }
+  if (!dnsSection || replacedDns) {
+    headerBlocks.push(dnsBlock);
   }
 
+  const headerText = headerBlocks.join(eol + eol);
+  clashYaml = clashYaml ? `${headerText}${eol}${eol}${clashYaml}` : `${headerText}${eol}`;
   return clashYaml;
 }
 
