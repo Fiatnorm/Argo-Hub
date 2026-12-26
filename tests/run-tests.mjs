@@ -571,11 +571,12 @@ describe('Subconverter probe, fallback & QR generator', () => {
     assert.equal(emptyCheck.backend, '');
   });
 
-  it('hot-patches Clash/Mihomo YAML with anti-DNS-leak template (base-mihomo.yaml)', () => {
+  it('hot-patches Clash/Mihomo YAML with anti-DNS-leak FakeIP template and IPv6 detection', () => {
     const sample = [
       'mode: Rule',
       'proxies:',
       '  - name: n1',
+      '    server: 104.16.1.1',
       'proxy-groups:',
       '  - name: 🚀 节点选择',
       '    type: select',
@@ -583,6 +584,7 @@ describe('Subconverter probe, fallback & QR generator', () => {
       '      - n1',
       'rules:',
       '  - GEOIP,CN,DIRECT',
+      '  - IP-ASN,13335,DIRECT',
       '  - IP-CIDR,1.2.3.0/24,DIRECT,no-resolve',
       '  - MATCH,🚀 节点选择',
     ].join('\n');
@@ -604,13 +606,18 @@ describe('Subconverter probe, fallback & QR generator', () => {
     assert.ok(/^tun:\n\s+enable:\s*false/m.test(patched));
     assert.ok(patched.includes('route-exclude-address:'));
     assert.ok(/^dns:\n\s+enable:\s*true/m.test(patched));
+    assert.ok(patched.includes('  ipv6: false'));
+    assert.ok(patched.includes('  use-hosts: false'));
     assert.ok(patched.includes('enhanced-mode: fake-ip'));
+    assert.ok(!patched.includes('fake-ip-range6:'));
     assert.ok(patched.includes('respect-rules: true'));
     assert.ok(patched.includes('direct-nameserver-follow-policy: true'));
     assert.ok(patched.includes('proxy-server-nameserver:'));
     assert.ok(patched.includes('direct-nameserver:'));
     assert.ok(patched.includes('"https://8.8.8.8/dns-query#🚀 节点选择"'));
     assert.ok(patched.includes('"https://1.1.1.1/dns-query#🚀 节点选择"'));
+    assert.ok(patched.includes('"https://1.12.12.12/dns-query#DIRECT"'));
+    assert.ok(patched.includes('"https://223.5.5.5/dns-query#DIRECT"'));
     assert.ok(patched.includes('"geosite:category-anticensorship":'));
     assert.ok(patched.includes('"+.services.googleapis.cn,+.xn--ngstr-lra8j.com":'));
     assert.ok(patched.includes('"geosite:private":'));
@@ -618,7 +625,84 @@ describe('Subconverter probe, fallback & QR generator', () => {
     assert.ok(patched.includes('"geosite:cn,geolocation-cn":'));
     assert.ok(!patched.includes('geosite:cn,geosite:geolocation-cn'));
     assert.ok(patched.includes('- GEOIP,CN,DIRECT,no-resolve'));
-    assert.equal((patched.match(/no-resolve/g) || []).length, 2);
+    assert.ok(patched.includes('- IP-ASN,13335,DIRECT,no-resolve'));
+    assert.equal((patched.match(/no-resolve/g) || []).length, 3);
+
+    // Replaces legacy fallback: even when respect-rules: true is present, plus redir-host
+    const fallbackWithRespect = [
+      'dns:',
+      '  enable: true',
+      '  enhanced-mode: fake-ip',
+      '  respect-rules: true',
+      '  proxy-server-nameserver:',
+      '    - https://223.5.5.5/dns-query#DIRECT',
+      '  direct-nameserver:',
+      '    - https://223.5.5.5/dns-query#DIRECT',
+      '  nameserver:',
+      '    - https://8.8.8.8/dns-query',
+      '  fallback:',
+      '    - https://1.1.1.1/dns-query',
+      'proxies:',
+      '  - { name: "v6-node", type: vless, server: "[2606:4700::1]", port: 443 }',
+      'proxy-groups:',
+      '  - { name: "PROXY", type: select, proxies: [v6-node] }',
+    ].join('\n');
+    const fixedFallback = patchClashConfig(fallbackWithRespect);
+    assert.ok(!fixedFallback.includes('fallback:'));
+    assert.ok(/^ipv6:\s*true$/m.test(fixedFallback));
+    assert.ok(fixedFallback.includes('  ipv6: false'));
+    assert.ok(!fixedFallback.includes('fake-ip-range6:'));
+    assert.ok(fixedFallback.includes('"https://8.8.8.8/dns-query#PROXY"'));
+    assert.equal(patchClashConfig(fixedFallback), fixedFallback);
+
+    // Nested braces & malformed IPv6 colon strings in flow-style proxies:
+    const nestedBraceV6 = [
+      'proxies:',
+      '  - { name: "{HK} Node", ws-opts: { path: "/x", headers: { Host: "a.com" } }, server: "[2606:4700::1]", port: 443 }',
+    ].join('\n');
+    assert.ok(/^ipv6:\s*true$/m.test(patchClashConfig(nestedBraceV6)));
+    const badColonProxy = 'proxies:\n  - { name: "bad", server: ":::", port: 443 }\n';
+    assert.ok(/^ipv6:\s*false$/m.test(patchClashConfig(badColonProxy)));
+
+    // Existing dns: with ipv6: true or fake-ip-range6: is replaced cleanly
+    const ipv6DnsYaml = [
+      'dns:',
+      '  enable: true',
+      '  ipv6: true',
+      '  enhanced-mode: fake-ip',
+      '  fake-ip-range6: fdfe:dcba:9876::1/64',
+      '  respect-rules: true',
+      '  proxy-server-nameserver:',
+      '    - https://223.5.5.5/dns-query#DIRECT',
+      '  direct-nameserver:',
+      '    - https://223.5.5.5/dns-query#DIRECT',
+      '  nameserver:',
+      '    - https://8.8.8.8/dns-query',
+      'proxies:',
+      '  - name: n1',
+    ].join('\n');
+    const fixedIpv6Dns = patchClashConfig(ipv6DnsYaml);
+    assert.ok(fixedIpv6Dns.includes('  ipv6: false'));
+    assert.ok(!fixedIpv6Dns.includes('fake-ip-range6:'));
+
+    const redirHostYaml = [
+      'dns:',
+      '  enable: true',
+      '  enhanced-mode: redir-host',
+      '  respect-rules: true',
+      '  proxy-server-nameserver:',
+      '    - https://223.5.5.5/dns-query#DIRECT',
+      '  direct-nameserver:',
+      '    - https://223.5.5.5/dns-query#DIRECT',
+      '  nameserver:',
+      '    - https://8.8.8.8/dns-query',
+      'proxies:',
+      '  - name: n1',
+      '    server: 104.16.1.1',
+    ].join('\n');
+    const fixedRedir = patchClashConfig(redirHostYaml);
+    assert.ok(fixedRedir.includes('enhanced-mode: fake-ip'));
+    assert.ok(!fixedRedir.includes('enhanced-mode: redir-host'));
 
     // Replaces legacy leaky domestic-first dns: block even when nameserver-policy & proxy-server-nameserver exist
     // and replaces conflicting port / socks-port / bind-address / allow-lan fields
@@ -885,7 +969,10 @@ describe('Subconverter probe, fallback & QR generator', () => {
     const cnRs = patched.route.rule_set.find((r) => r.tag === 'geoip-cn');
     assert.equal(cnRs.download_detour, 'PROXY');
     assert.equal(cnRs.format, 'binary');
-    assert.ok(cnRs.url.endsWith('/geoip-cn.srs'));
+    assert.equal(
+      cnRs.url,
+      'https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geoip/cn.srs'
+    );
 
     // Route rules patched
     const privateCnRule = patched.route.rules[3];
@@ -914,19 +1001,21 @@ describe('Subconverter probe, fallback & QR generator', () => {
     assert.equal(proxyDns.server, 'dns.google');
     assert.equal(proxyDns.domain_resolver, 'dns_direct');
     assert.equal(proxyDns.domain_strategy, 'ipv4_only');
-    assert.equal(proxyDns.detour, undefined);
+    // Remote DNS detour routes through PROXY instead of leaking directly
+    assert.equal(proxyDns.detour, 'PROXY');
     assert.equal(proxyDns.address, undefined);
 
     const directDns = patched.dns.servers.find((s) => s.tag === 'dns_direct');
     assert.equal(directDns.type, 'udp');
     assert.equal(directDns.server, '223.5.5.5');
 
-    // Cloudflare DNS IPs replaced ONLY inside dns.servers (not in outbounds!)
+    // Cloudflare DNS IPs preserved verbatim (legacy edgetunnel 1.1.1.1 -> 8.8.8.8 rewrite removed)
     const cfV4Dns = patched.dns.servers.find((s) => s.tag === 'dns_cf_v4');
     assert.equal(cfV4Dns.type, 'https');
-    assert.equal(cfV4Dns.server, '8.8.8.8');
+    assert.equal(cfV4Dns.server, '1.1.1.1');
+    assert.equal(cfV4Dns.detour, 'PROXY');
     const cfBareDns = patched.dns.servers.find((s) => s.tag === 'dns_cf_bare');
-    assert.equal(cfBareDns.server, '8.8.4.4');
+    assert.equal(cfBareDns.server, '1.0.0.1');
     assert.equal(patched.outbounds[0].server, '1.1.1.1');
 
     const customDns = patched.dns.servers.find((s) => s.tag === 'dns_custom');
@@ -940,7 +1029,7 @@ describe('Subconverter probe, fallback & QR generator', () => {
     const fakeipDns = patched.dns.servers.find((s) => s.type === 'fakeip');
     assert.ok(fakeipDns);
     assert.equal(fakeipDns.inet4_range, '198.18.0.0/15');
-    assert.equal(fakeipDns.inet6_range, 'fc00::/18');
+    assert.equal(fakeipDns.inet6_range, undefined);
 
     assert.equal(
       patched.dns.servers.some((s) => s.tag === 'dns_block'),
@@ -952,6 +1041,11 @@ describe('Subconverter probe, fallback & QR generator', () => {
       rcode: 'REFUSED',
     });
     assert.deepEqual(patched.dns.rules[1], {
+      query_type: ['AAAA'],
+      action: 'predefined',
+      rcode: 'NOERROR',
+    });
+    assert.deepEqual(patched.dns.rules[2], {
       rule_set: ['geosite-cn'],
       server: 'dns_direct',
       action: 'route',
@@ -965,9 +1059,11 @@ describe('Subconverter probe, fallback & QR generator', () => {
     // Original node untouched
     assert.equal(patched.outbounds[0].uuid, 'keep-me');
     assert.equal(patched.outbounds[0].tls, undefined);
+    // Idempotent
+    assert.equal(patchSingboxConfig(JSON.stringify(patched)), JSON.stringify(patched, null, 2));
   });
 
-  it('synthesizes Throne/v2rayN Bypass-China anti-leak DNS for Sing-Box 1.12+ when dns is missing', () => {
+  it('synthesizes anti-leak FakeIP DNS stack for Sing-Box 1.12+ when dns is missing or incomplete', () => {
     const minimal = {
       inbounds: [{ type: 'tun', tag: 'tun-in' }],
       outbounds: [
@@ -977,7 +1073,8 @@ describe('Subconverter probe, fallback & QR generator', () => {
       ],
       route: { rules: [{ geoip: ['cn'], outbound: 'DIRECT' }] },
     };
-    const patched = JSON.parse(patchSingboxConfig(JSON.stringify(minimal)));
+    const patchedStr = patchSingboxConfig(JSON.stringify(minimal));
+    const patched = JSON.parse(patchedStr);
     assert.equal(patched.dns.final, 'dns-remote');
     assert.equal(patched.dns.strategy, 'ipv4_only');
     assert.deepEqual(patched.route.default_domain_resolver, {
@@ -987,27 +1084,60 @@ describe('Subconverter probe, fallback & QR generator', () => {
     assert.equal(patched.experimental.cache_file.enabled, true);
     assert.equal(patched.experimental.cache_file.store_fakeip, false);
 
+    // Remote DoH servers (8.8.8.8 + 1.1.1.1) via proxy selector, no bootstrap domain_resolver needed
     const remoteSrv = patched.dns.servers.find((s) => s.tag === 'dns-remote');
     assert.equal(remoteSrv.type, 'https');
     assert.equal(remoteSrv.server, '8.8.8.8');
     assert.equal(remoteSrv.detour, '🚀 节点选择');
-    assert.equal(remoteSrv.domain_resolver, 'dns-local');
+    assert.equal(remoteSrv.domain_resolver, undefined);
+    const remoteCfSrv = patched.dns.servers.find((s) => s.tag === 'dns-remote-cf');
+    assert.equal(remoteCfSrv.type, 'https');
+    assert.equal(remoteCfSrv.server, '1.1.1.1');
+    assert.equal(remoteCfSrv.detour, '🚀 节点选择');
+    assert.equal(remoteCfSrv.domain_resolver, undefined);
 
+    // Direct DoH servers (1.12.12.12 + 223.5.5.5) direct, no bootstrap domain_resolver needed
     const directSrv = patched.dns.servers.find((s) => s.tag === 'dns-direct');
     assert.equal(directSrv.type, 'https');
-    assert.equal(directSrv.server, '223.5.5.5');
-    assert.equal(directSrv.domain_resolver, 'dns-local');
+    assert.equal(directSrv.server, '1.12.12.12');
+    assert.equal(directSrv.detour, undefined);
+    assert.equal(directSrv.domain_resolver, undefined);
+    const directAliSrv = patched.dns.servers.find((s) => s.tag === 'dns-direct-ali');
+    assert.equal(directAliSrv.type, 'https');
+    assert.equal(directAliSrv.server, '223.5.5.5');
+    assert.equal(directAliSrv.detour, undefined);
+
+    // IPv4-only FakeIP enabled (no inet6_range)
+    const fakeipSrv = patched.dns.servers.find((s) => s.tag === 'dns-fakeip');
+    assert.equal(fakeipSrv.type, 'fakeip');
+    assert.equal(fakeipSrv.inet4_range, '198.18.0.0/15');
+    assert.equal(fakeipSrv.inet6_range, undefined);
 
     // Uses 1.12+ actions only (no 1.14-only evaluate/respond/race)
-    assert.ok(patched.dns.rules.every((r) => !['evaluate', 'respond'].includes(r.action)));
-    const acRuleIdx = patched.dns.rules.findIndex((r) =>
-      Array.isArray(r.rule_set) && r.rule_set.includes('geosite-category-anticensorship')
+    assert.ok(patched.dns.rules.every((r) => !['evaluate', 'respond', 'race'].includes(r.action)));
+    const aaaaIdx = patched.dns.rules.findIndex(
+      (r) => r.action === 'predefined' && Array.isArray(r.query_type) && r.query_type.includes('AAAA') && !r.domain
     );
-    const cnRuleIdx = patched.dns.rules.findIndex((r) =>
-      Array.isArray(r.rule_set) && r.rule_set.includes('geosite-cn')
+    const acFakeipIdx = patched.dns.rules.findIndex(
+      (r) =>
+        Array.isArray(r.rule_set) &&
+        r.rule_set.includes('geosite-category-anticensorship') &&
+        r.server === 'dns-fakeip'
     );
-    assert.ok(acRuleIdx !== -1 && cnRuleIdx !== -1 && acRuleIdx < cnRuleIdx);
-    assert.equal(patched.dns.rules[acRuleIdx].server, 'dns-remote');
+    const cnRuleIdx = patched.dns.rules.findIndex(
+      (r) => Array.isArray(r.rule_set) && r.rule_set.includes('geosite-cn')
+    );
+    const fallbackFakeipIdx = patched.dns.rules.findIndex(
+      (r) =>
+        Array.isArray(r.query_type) &&
+        r.query_type.includes('A') &&
+        r.server === 'dns-fakeip' &&
+        !r.rule_set &&
+        !r.domain_suffix &&
+        !r.clash_mode
+    );
+    assert.ok(aaaaIdx !== -1 && acFakeipIdx !== -1 && cnRuleIdx !== -1 && fallbackFakeipIdx !== -1);
+    assert.ok(aaaaIdx < acFakeipIdx && acFakeipIdx < cnRuleIdx && cnRuleIdx < fallbackFakeipIdx);
     assert.equal(patched.dns.rules[cnRuleIdx].server, 'dns-direct');
 
     // Synthesized rule sets use MetaCubeX testingcf mirror
@@ -1015,9 +1145,40 @@ describe('Subconverter probe, fallback & QR generator', () => {
     assert.ok(acRs.url.includes('testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geosite/category-anticensorship.srs'));
     assert.equal(acRs.download_detour, '🚀 节点选择');
 
-    // TUN sniff & hijack-dns ensured
+    // TUN sniff & hijack-dns ensured (no eager resolve rule -> AsIs domain handling)
     assert.equal(patched.route.rules[0].action, 'sniff');
     assert.equal(patched.route.rules[1].action, 'hijack-dns');
+    assert.ok(!patched.route.rules.some((r) => r.action === 'resolve'));
+    // Idempotent
+    assert.equal(patchSingboxConfig(patchedStr), patchedStr);
+
+    // Incomplete legacy DNS (no fakeip) is replaced cleanly without leaking unused rule_sets
+    const incomplete = {
+      outbounds: [{ type: 'selector', tag: 'PROXY', outbounds: ['DIRECT'] }],
+      dns: {
+        servers: [{ tag: 'dns-direct', type: 'https', server: '223.5.5.5' }],
+        rules: [{ geosite: ['unused-old'], server: 'dns-direct' }],
+      },
+    };
+    const patchedIncomplete = JSON.parse(patchSingboxConfig(JSON.stringify(incomplete)));
+    assert.equal(patchedIncomplete.dns.final, 'dns-remote');
+    assert.ok(patchedIncomplete.dns.servers.some((s) => s.type === 'fakeip'));
+    assert.ok(!patchedIncomplete.route.rule_set.some((r) => r.tag === 'geosite-unused-old'));
+
+    // Neutral-tagged remote DoH server (8.8.8.8) with detour DIRECT is routed via PROXY
+    const neutralRemote = {
+      outbounds: [{ type: 'selector', tag: 'PROXY', outbounds: ['DIRECT'] }],
+      dns: {
+        servers: [
+          { tag: 'my-doh', type: 'https', server: '8.8.8.8', detour: 'DIRECT' },
+          { tag: 'dns-direct', type: 'https', server: '223.5.5.5' },
+          { tag: 'dns-fakeip', type: 'fakeip', inet4_range: '198.18.0.0/15' },
+        ],
+      },
+    };
+    const patchedNeutral = JSON.parse(patchSingboxConfig(JSON.stringify(neutralRemote)));
+    assert.equal(patchedNeutral.dns.servers.find((s) => s.tag === 'my-doh').detour, 'PROXY');
+    assert.equal(patchedNeutral.dns.final, 'my-doh');
 
     // Does not misclassify unrelated server tags containing "ali" (e.g. alias-remote) as domestic DNS
     const aliasRemote = {
@@ -1026,12 +1187,20 @@ describe('Subconverter probe, fallback & QR generator', () => {
         servers: [
           { tag: 'alias-remote', type: 'https', server: '8.8.8.8', detour: 'PROXY' },
           { tag: 'dns-direct', type: 'https', server: '223.5.5.5' },
+          { tag: 'dns-fakeip', type: 'fakeip', inet4_range: '198.18.0.0/15', inet6_range: 'fc00::/18' },
         ],
       },
     };
     const patchedAlias = JSON.parse(patchSingboxConfig(JSON.stringify(aliasRemote)));
     assert.equal(patchedAlias.dns.final, 'alias-remote');
-    assert.equal(patchedAlias.route.default_domain_resolver, 'dns-direct');
+    assert.deepEqual(patchedAlias.route.default_domain_resolver, {
+      server: 'dns-direct',
+      strategy: 'ipv4_only',
+    });
+    assert.equal(
+      patchedAlias.dns.servers.find((s) => s.type === 'fakeip').inet6_range,
+      undefined
+    );
   });
 
   it('generates valid QR matrix & SVG', () => {

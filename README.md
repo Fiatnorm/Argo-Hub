@@ -1,4 +1,4 @@
-# Argo-Hub · AGH v2026.12.26.03
+# Argo-Hub · AGH v2026.12.26.04
 
 Argo-Hub（简称 **AGH**）是运行在 Cloudflare Workers 或 Cloudflare Pages 上的优选节点订阅中心。它为 [Argo-Xray (AGX)](https://github.com/Fiatnorm/Argo-Xray) 与 [Argo-Singbox (AGS)](https://github.com/Fiatnorm/Argo-Singbox) 的原始节点动态替换优选地址与自定义 Host，并提供简洁的网页端管理面板与多格式订阅。
 
@@ -69,7 +69,7 @@ Argo-Hub（简称 **AGH**）是运行在 Cloudflare Workers 或 Cloudflare Pages
 - **导入客户端**：在 **Subs** 页面点击对应格式的 `QR`、`Copy`、`Open` 或 `Download`。`Open` 可在浏览器中直接预览内容，`Download` 下载配置文件。
 - **自适应订阅**：`auto` 会根据客户端自动返回 Clash、Sing-Box 或 Base64 订阅。
 - **隐私保护**：调用第三方转换后端生成 Clash / Sing-Box 订阅时，仅传递临时回调令牌与脱敏占位节点（隐藏访问密钥、UUID/密码、路径与域名），返回后再于本地无损还原。
-- **防 DNS 泄露热补丁**：Clash / Mihomo 订阅完整对齐 `Mihomo-Bypass-China/base-mihomo.yaml`（基础运行参数、`profile`、`geodata-mode`/`geox-url`、`sniffer`、`tun` 模板、`fake-ip`、`respect-rules`、`proxy-server-nameserver`、`direct-nameserver-follow-policy`、`direct-nameserver`、`nameserver-policy` 白名单分流与 `no-resolve` 补齐，自动替换默认国内 DNS 或无 `respect-rules` 的 `fallback` 泄露模板）；Sing-Box 1.12+ 订阅自动迁移旧版字段并补齐 Throne / v2rayN 绕过大陆防泄露 DNS（`dns-remote` 兜底、`dns-direct` 国内分流、`dns-local` 局域网解析与 `route.default_domain_resolver`）。
+- **防 DNS 泄露热补丁**：Clash / Mihomo 订阅完整对齐 `Mihomo-Bypass-China/base-mihomo.yaml`（基础运行参数、`profile`、`geodata-mode`/`geox-url`、`sniffer`、`tun` 模板、`use-hosts: false`、`fake-ip` 且禁用 DNS/FakeIP IPv6、`respect-rules`、`proxy-server-nameserver`、`direct-nameserver-follow-policy`、`direct-nameserver`、`nameserver` 远程 DoH `8.8.8.8`/`1.1.1.1`、`direct`/`proxy-server` DoH `1.12.12.12`/`223.5.5.5`、`nameserver-policy` 白名单分流与 `GEOIP`/`IP-CIDR`/`IP-CIDR6`/`IP-ASN` `,no-resolve` 补齐；自动替换 `fallback:`/`fallback-filter:`、默认国内 DNS、`redir-host` 或缺失关键字段的 `dns:` 块；仅在节点含 IPv6 字面地址时开启顶层 `ipv6: true`）；Sing-Box 1.12+ 订阅统一迁移至 `MetaCubeX/meta-rules-dat@sing`（`testingcf.jsdelivr.net` `.srs`）并移除旧版 `1.1.1.1` → `8.8.8.8` 改写，自动补齐防泄露 IPv4-only FakeIP DNS 栈（`dns-remote` `8.8.8.8` + `dns-remote-cf` `1.1.1.1`、`dns-direct` `1.12.12.12` + `dns-direct-ali` `223.5.5.5`、`dns-local`、`dns-fakeip` 无 `inet6_range`、`AAAA` 预定义空 `NOERROR`、`AsIs` 域名处理、`route.default_domain_resolver` 与 `store_fakeip: false`）。
 - **协议说明**：Sing-Box 与转换后端暂不支持 `VLESS+XHTTP`，生成 `sing-box` 订阅时会自动跳过该协议；`VLESS+XHTTP` 仍完整保留在 `raw`、`base64` 与 `clash` 中。
 - **优选分配**：严格按优选 IP 列表顺序均分给各协议节点（与 `edgetunnel` 保持一致）；当优选地址数不少于原始节点数时，所有节点均分配优选地址并按 `-01`、`-02` 递增编号；少于原始节点数时，随机选中的节点分配优选地址并命名为 `-01`，其余节点保留原地址与原名称。
 

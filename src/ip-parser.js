@@ -18,7 +18,7 @@ function isValidDomain(host) {
 /**
  * Validate a bare IPv6 literal strictly via WHATWG URL parsing.
  */
-function isValidIPv6(host) {
+export function isValidIPv6(host) {
   if (!/^[0-9a-fA-F:]+$/.test(host) || !isBareIPv6(host)) return false;
   try {
     new URL(`http://[${host}]`);
