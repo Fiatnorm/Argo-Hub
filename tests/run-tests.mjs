@@ -569,6 +569,13 @@ describe('Subconverter probe, fallback & QR generator', () => {
     const emptyCheck = await checkSubconverterBackend('');
     assert.equal(emptyCheck.ok, false);
     assert.equal(emptyCheck.backend, '');
+
+    // Oversized /version probe response (> 64KB) is rejected safely
+    const hugeCheck = await checkSubconverterBackend('https://huge.example.com', {
+      fetchImpl: async () => new Response('x'.repeat(70 * 1024), { status: 200 }),
+    });
+    assert.equal(hugeCheck.ok, false);
+    assert.ok(hugeCheck.error.includes('响应体积过大'));
   });
 
   it('hot-patches Clash/Mihomo YAML with anti-DNS-leak FakeIP template and IPv6 detection', () => {
@@ -823,6 +830,44 @@ describe('Subconverter probe, fallback & QR generator', () => {
     assert.ok(patchedExisting.includes('name: "foo mode: Rule"'));
     assert.ok(patchedExisting.includes('enable: false'));
     assert.equal(patchClashConfig(patchedExisting), patchedExisting);
+
+    // Multi-line flow dns: block, dns: null, and inline comments are handled cleanly without duplicate keys
+    const multiLineFlowDns = [
+      'dns: { # inline comment with } brace',
+      '  enable: true,',
+      '  # enable: false',
+      '  nameserver: [223.5.5.5]',
+      '}',
+      'proxies:',
+      '  - name: v6-commented',
+      '    server: "[2606:4700::1]" # IPv6 node',
+      'proxy-groups:',
+      '  - name: "🚀 节点选择" # main selector',
+      '    type: select # selector type',
+      '    proxies:',
+      '      - v6-commented',
+    ].join('\n');
+    const fixedMultiLineFlow = patchClashConfig(multiLineFlowDns);
+    assert.equal((fixedMultiLineFlow.match(/^dns:/gm) || []).length, 1);
+    assert.ok(/^ipv6:\s*true$/m.test(fixedMultiLineFlow));
+    assert.ok(fixedMultiLineFlow.includes('"https://8.8.8.8/dns-query#🚀 节点选择"'));
+    assert.equal(patchClashConfig(fixedMultiLineFlow), fixedMultiLineFlow);
+
+    const nullDnsYaml = 'dns: null\nproxies:\n  - name: n1\n';
+    const fixedNullDns = patchClashConfig(nullDnsYaml);
+    assert.equal((fixedNullDns.match(/^dns:/gm) || []).length, 1);
+    assert.ok(fixedNullDns.includes('enhanced-mode: fake-ip'));
+
+    // Valid anti-leak flow dns: block must NOT falsely match direct-nameserver IPs as default nameserver
+    const validFlowAntiLeak = [
+      'dns: { enable: true, enhanced-mode: fake-ip, respect-rules: true, nameserver: https://8.8.8.8/dns-query#PROXY, proxy-server-nameserver: [https://1.12.12.12/dns-query#DIRECT], direct-nameserver: [https://223.5.5.5/dns-query#DIRECT] }',
+      'proxies:',
+      '  - name: n1',
+      '    server: 104.16.1.1',
+    ].join('\n');
+    const keptFlow = patchClashConfig(validFlowAntiLeak);
+    assert.equal((keptFlow.match(/^dns:/gm) || []).length, 1);
+    assert.ok(keptFlow.includes('nameserver: https://8.8.8.8/dns-query#PROXY'));
 
     // Quotes & backslashes in subName are sanitized in ASCII filename header
     const hdrs = buildSubscriptionHeaders({
@@ -1269,6 +1314,44 @@ describe('Subconverter probe, fallback & QR generator', () => {
     assert.equal(
       patchedAlias.dns.servers.find((s) => s.type === 'fakeip').inet6_range,
       undefined
+    );
+
+    // Lowercase empty direct outbound is stripped/re-routed, custom direct outbound is preserved,
+    // 1.1.1.10 is not misclassified as 1.1.1.1, and conditional AAAA rule does not suppress global AAAA guard
+    const edgeSb = {
+      ntp: { enabled: true, server: 'time.apple.com', detour: 'direct' },
+      outbounds: [
+        { type: 'selector', tag: 'PROXY', outbounds: ['direct'] },
+        { type: 'direct', tag: 'direct' },
+        { type: 'direct', tag: 'DIRECT', bind_interface: 'eth0' },
+      ],
+      dns: {
+        servers: [
+          { tag: 'dns-remote', type: 'https', server: '1.1.1.1', detour: 'direct' },
+          { tag: 'dns-custom-ip', type: 'udp', server: '1.1.1.10', detour: 'DIRECT' },
+          { tag: 'dns-direct', type: 'https', server: '223.5.5.5', detour: 'DIRECT' },
+          { tag: 'dns-fakeip', type: 'fakeip', inet4_range: '198.18.0.0/15' },
+        ],
+        rules: [
+          { domain_regex: ['^example\\.com$'], query_type: ['AAAA'], action: 'predefined', rcode: 'NOERROR' },
+        ],
+      },
+    };
+    const patchedEdge = JSON.parse(patchSingboxConfig(JSON.stringify(edgeSb)));
+    assert.equal(patchedEdge.ntp.detour, undefined);
+    assert.equal(patchedEdge.dns.servers.find((s) => s.tag === 'dns-remote').detour, 'PROXY');
+    assert.equal(patchedEdge.dns.servers.find((s) => s.tag === 'dns-custom-ip').detour, 'DIRECT');
+    assert.equal(patchedEdge.dns.servers.find((s) => s.tag === 'dns-direct').detour, 'DIRECT');
+    assert.ok(
+      patchedEdge.dns.rules.some(
+        (r) =>
+          r.action === 'predefined' &&
+          Array.isArray(r.query_type) &&
+          r.query_type.includes('AAAA') &&
+          !r.domain_regex &&
+          !r.domain &&
+          !r.rule_set
+      )
     );
   });
 

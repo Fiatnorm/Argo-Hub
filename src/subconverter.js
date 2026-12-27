@@ -22,6 +22,7 @@ import {
 const SUBCONVERTER_TEXT_ENCODER = new TextEncoder();
 const SUBCONVERTER_TEXT_DECODER = new TextDecoder('utf-8');
 const MAX_CONVERTED_RESPONSE_BYTES = 10 * 1024 * 1024;
+const MAX_BACKEND_CHECK_BYTES = 64 * 1024;
 const PROXY_GROUP_EXCLUDE_RE =
   /直连|direct|拦截|reject|block|广告|ban|漏网|final|自动|auto|故障|fallback|负载|balance/i;
 
@@ -309,7 +310,8 @@ export async function checkSubconverterBackend(
       };
     }
 
-    const text = (await response.text()).trim();
+    const textBuffer = await readResponseBufferWithLimit(response, MAX_BACKEND_CHECK_BYTES);
+    const text = SUBCONVERTER_TEXT_DECODER.decode(textBuffer).trim();
     const latencyMs = Date.now() - start;
 
     if (!text || /^<!doctype\s+html/i.test(text) || /^<html[\s>]/i.test(text)) {
@@ -545,8 +547,39 @@ function hasYamlTopLevelKey(lines, key) {
 }
 
 /**
+ * Strip a YAML 1.2 inline comment (`# ...`) outside quotes while preserving
+ * unquoted `#fragment` URL suffixes like `https://8.8.8.8/dns-query#Proxy`.
+ * @param {string} line
+ * @returns {string}
+ */
+function stripYamlComment(line) {
+  const str = String(line ?? '');
+  let quote = '';
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (quote) {
+      if (quote === '"' && ch === '\\') {
+        i++;
+      } else if (quote === "'" && ch === "'" && str[i + 1] === "'") {
+        i++;
+      } else if (ch === quote) {
+        quote = '';
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '#' && (i === 0 || /\s/.test(str[i - 1]))) {
+      return str.slice(0, i);
+    }
+  }
+  return str;
+}
+
+/**
  * Extract the top-level YAML block range `[startIdx, endIdx)` for a given key (e.g. `dns`, `proxy-groups`, `rules`).
- * Supports both indented block sections and single-line flow mappings (`dns: { ... }`).
+ * Supports indented block sections, single-line/multi-line flow mappings (`dns: { ... }`),
+ * and explicit null/empty scalars (`dns: null` / `dns: ~`).
  * Returns `null` if the key does not exist at column 0.
  * @param {string[]} lines
  * @param {string} key
@@ -554,10 +587,15 @@ function hasYamlTopLevelKey(lines, key) {
  */
 function findYamlTopLevelSection(lines, key) {
   const blockRe = new RegExp(`^${key}:\\s*(?:#.*)?$`);
-  const flowRe = new RegExp(`^${key}:\\s*\\{.*\\}\\s*(?:#.*)?$`);
+  const flowStartRe = new RegExp(`^${key}:\\s*\\{`);
+  const nullScalarRe = new RegExp(`^${key}:\\s*(?:null|~)\\s*(?:#.*)?$`, 'i');
   let startIdx = -1;
   for (let i = 0; i < lines.length; i++) {
-    if (flowRe.test(lines[i])) {
+    if (flowStartRe.test(lines[i])) {
+      const { lastIdx } = readYamlFlowBlock(lines, i, lines.length);
+      return { startIdx: i, endIdx: lastIdx + 1 };
+    }
+    if (nullScalarRe.test(lines[i])) {
       return { startIdx: i, endIdx: i + 1 };
     }
     if (blockRe.test(lines[i])) {
@@ -616,7 +654,7 @@ function escapeYamlDoubleQuoted(value) {
  * @returns {{ text: string, lastIdx: number }}
  */
 function readYamlFlowBlock(lines, startIdx, endIdx) {
-  let text = lines[startIdx].trim();
+  let text = stripYamlComment(lines[startIdx]).trim();
   let depth = 0;
   let quote = '';
   let idx = startIdx;
@@ -643,7 +681,8 @@ function readYamlFlowBlock(lines, startIdx, endIdx) {
   scanLine(text);
   while (depth > 0 && idx + 1 < endIdx) {
     idx++;
-    const next = lines[idx].trim();
+    const next = stripYamlComment(lines[idx]).trim();
+    if (!next) continue;
     text += ' ' + next;
     scanLine(next);
   }
@@ -683,14 +722,15 @@ function detectClashProxyGroupName(lines) {
     }
 
     // Block style: - name: ...
-    const blockName = trimmed.match(/^-\s+name:\s*(.+)$/);
+    const cleanLine = stripYamlComment(trimmed).trim();
+    const blockName = cleanLine.match(/^-\s+name:\s*(.+)$/);
     if (blockName) {
       current = { name: unquoteYamlScalar(blockName[1]), type: '' };
       groups.push(current);
       continue;
     }
     if (current) {
-      const typeMatch = trimmed.match(/^type:\s*(.+)$/);
+      const typeMatch = cleanLine.match(/^type:\s*(.+)$/);
       if (typeMatch && !current.type) {
         current.type = unquoteYamlScalar(typeMatch[1]).toLowerCase();
       }
@@ -740,7 +780,8 @@ function hasClashIpv6ProxyServer(lines) {
       continue;
     }
 
-    const blockServer = trimmed.match(/^(?:-\s+)?server:\s*("(?:\\.|[^"])*"|'(?:''|[^'])*'|[^#\r\n]+)/);
+    const cleanLine = stripYamlComment(trimmed).trim();
+    const blockServer = cleanLine.match(/^(?:-\s+)?server:\s*("(?:\\.|[^"])*"|'(?:''|[^'])*'|[^#\r\n]+)/);
     if (blockServer && isIpv6LiteralHost(blockServer[1])) {
       return true;
     }
@@ -749,9 +790,58 @@ function hasClashIpv6ProxyServer(lines) {
 }
 
 /**
+ * Extract the raw value of the `nameserver:` field inside a comment-stripped Clash `dns:` section
+ * without bleeding into neighboring keys such as `direct-nameserver:` or `proxy-server-nameserver:`.
+ * @param {string} cleanDnsText
+ * @returns {string}
+ */
+function extractYamlDnsNameserverValue(cleanDnsText) {
+  if (/^dns:\s*\{/i.test(cleanDnsText)) {
+    const match = cleanDnsText.match(/(?:^|[{,\s])nameserver\s*:\s*/);
+    if (!match) return '';
+    let idx = match.index + match[0].length;
+    const start = idx;
+    let quote = '';
+    let bracketDepth = 0;
+    for (; idx < cleanDnsText.length; idx++) {
+      const ch = cleanDnsText[idx];
+      if (quote) {
+        if (quote === '"' && ch === '\\') idx++;
+        else if (quote === "'" && ch === "'" && cleanDnsText[idx + 1] === "'") idx++;
+        else if (ch === quote) quote = '';
+        continue;
+      }
+      if (ch === '"' || ch === "'") quote = ch;
+      else if (ch === '[') bracketDepth++;
+      else if (ch === ']') bracketDepth = Math.max(0, bracketDepth - 1);
+      else if (bracketDepth === 0 && (ch === ',' || ch === '}')) break;
+    }
+    return cleanDnsText.slice(start, idx);
+  }
+
+  const lines = cleanDnsText.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const match = lines[i].match(/^(\s*)nameserver\s*:\s*(.*)$/);
+    if (!match) continue;
+    const baseIndent = match[1].length;
+    const collected = [match[2]];
+    for (let j = i + 1; j < lines.length; j++) {
+      const line = lines[j];
+      if (!line.trim()) continue;
+      const indent = (line.match(/^(\s*)/)?.[1] || '').length;
+      if (indent <= baseIndent && !/^\s*-/.test(line)) break;
+      collected.push(line);
+    }
+    return collected.join('\n');
+  }
+  return '';
+}
+
+/**
  * Determine whether an existing Clash `dns:` section should be replaced by the
  * standardized anti-DNS-leak FakeIP DNS block:
  * - Respects explicitly disabled DNS (`enable: false`)
+ * - Replaces empty/null `dns:` sections
  * - Replaces legacy `fallback:` / `fallback-filter:` syntax (compatibility & leak risk)
  * - Replaces domestic default `nameserver:` (unmatched domains leak domestically)
  * - Replaces IPv6-enabled DNS (`dns.ipv6: true`) or `fake-ip-range6:`
@@ -761,7 +851,11 @@ function hasClashIpv6ProxyServer(lines) {
  * @returns {boolean}
  */
 function shouldReplaceClashDnsBlock(dnsSectionText) {
-  const lower = String(dnsSectionText || '').toLowerCase();
+  const cleaned = String(dnsSectionText || '')
+    .split(/\r?\n/)
+    .map((line) => stripYamlComment(line))
+    .join('\n');
+  const lower = cleaned.toLowerCase();
   if (/(?:^|[{,\s])enable\s*:\s*false\b/m.test(lower)) return false;
 
   if (/(?:^|[{,\s])fallback(?:-filter)?\s*:/m.test(lower)) {
@@ -776,10 +870,8 @@ function shouldReplaceClashDnsBlock(dnsSectionText) {
 
   const domesticDnsRe =
     /(sm2\.doh\.pub|doh\.pub|dns\.alidns\.com|alidns\.com|223\.5\.5\.5|223\.6\.6\.6|119\.29\.29\.29|114\.114\.114\.114|1\.12\.12\.12)/;
-  const nameserverMatch = lower.match(
-    /(?:^|[{,\s])nameserver\s*:\s*(\[[^\]]*\]|[\s\S]*?)(?=^\s{0,2}[a-z0-9_-]+\s*:|$)/m
-  );
-  if (nameserverMatch && domesticDnsRe.test(nameserverMatch[1])) {
+  const nameserverValue = extractYamlDnsNameserverValue(lower);
+  if (nameserverValue && domesticDnsRe.test(nameserverValue)) {
     return true;
   }
 
@@ -1046,6 +1138,14 @@ export function patchClashConfig(rawYaml) {
     const existingDnsText = lines.slice(dnsSection.startIdx, dnsSection.endIdx).join('\n');
     if (shouldReplaceClashDnsBlock(existingDnsText)) {
       lines.splice(dnsSection.startIdx, dnsSection.endIdx - dnsSection.startIdx);
+      if (
+        dnsSection.startIdx > 0 &&
+        dnsSection.startIdx < lines.length &&
+        !lines[dnsSection.startIdx - 1].trim() &&
+        !lines[dnsSection.startIdx].trim()
+      ) {
+        lines.splice(dnsSection.startIdx, 1);
+      }
       replacedDns = true;
     }
   }
@@ -1227,8 +1327,9 @@ function isRemoteSingboxDnsServer(server) {
   return (
     !isDomesticSingboxDnsServer(server) &&
     (hasProxyDetour ||
-      /remote|proxy|google|foreign|overseas|cf/.test(tag) ||
-      /(?:8\.8\.8\.8|8\.8\.4\.4|1\.1\.1\.1|1\.0\.0\.1|dns\.google|cloudflare-dns\.com)/.test(srv))
+      /(?:^|[-_])(?:remote|proxy|google|foreign|overseas|cf)(?:$|[-_])/.test(tag) ||
+      /(?:^|\/\/|@)(?:8\.8\.8\.8|8\.8\.4\.4|1\.1\.1\.1|1\.0\.0\.1)(?::\d+)?(?:$|\/)/.test(srv) ||
+      /\b(?:dns\.google|cloudflare-dns\.com)\b/.test(srv))
   );
 }
 
@@ -1439,6 +1540,24 @@ function patchSingboxConfigObject(config) {
         ? rule.server
         : null;
     const proxyGroupTag = detectSingboxProxyGroupTag(config);
+    const isEmptyDirectOutbound = (tag) => {
+      if (typeof tag !== 'string' || tag.toLowerCase() !== 'direct') return false;
+      const outbounds = Array.isArray(config.outbounds) ? config.outbounds : [];
+      const match = outbounds.find((o) => o && typeof o === 'object' && o.tag === tag);
+      if (!match) return tag === 'DIRECT';
+      return (
+        match.type === 'direct' &&
+        Object.keys(match).every((k) => k === 'type' || k === 'tag')
+      );
+    };
+    const needsDnsSynthesis = (dnsObj) => {
+      const servers = Array.isArray(dnsObj?.servers) ? dnsObj.servers : [];
+      return (
+        servers.length === 0 ||
+        !servers.some((s) => s?.type === 'fakeip') ||
+        !servers.some((s) => isRemoteSingboxDnsServer(s))
+      );
+    };
 
     const addRuleSet = (type, code, { defaultDetour = null } = {}) => {
       if (!code || typeof code !== 'string') return null;
@@ -1723,7 +1842,7 @@ function patchSingboxConfigObject(config) {
           }
           delete server.address_resolver;
           delete server.address_strategy;
-          if (server.detour === 'DIRECT') {
+          if (isEmptyDirectOutbound(server.detour)) {
             if (isRemoteSingboxDnsServer(server) && proxyGroupTag) {
               server.detour = proxyGroupTag;
             } else {
@@ -1762,15 +1881,7 @@ function patchSingboxConfigObject(config) {
         }
       }
 
-      const migratedHasFakeip =
-        Array.isArray(dns.servers) && dns.servers.some((s) => s?.type === 'fakeip');
-      const migratedHasRemote =
-        Array.isArray(dns.servers) && dns.servers.some((s) => isRemoteSingboxDnsServer(s));
-      const willReplaceDns =
-        !Array.isArray(dns.servers) ||
-        dns.servers.length === 0 ||
-        !migratedHasFakeip ||
-        !migratedHasRemote;
+      const willReplaceDns = needsDnsSynthesis(dns);
 
       if (Array.isArray(dns.rules) && !willReplaceDns) {
         const dnsRouteFields = new Set([
@@ -1825,10 +1936,7 @@ function patchSingboxConfigObject(config) {
     }
 
     // Ensure complete anti-DNS-leak FakeIP DNS stack for Sing-Box 1.12+
-    const existingServers = Array.isArray(config.dns?.servers) ? config.dns.servers : [];
-    const hasFakeip = existingServers.some((s) => s?.type === 'fakeip');
-    const hasRemote = existingServers.some((s) => isRemoteSingboxDnsServer(s));
-    const shouldSynthesizeDns = existingServers.length === 0 || !hasFakeip || !hasRemote;
+    const shouldSynthesizeDns = needsDnsSynthesis(config.dns);
 
     if (shouldSynthesizeDns) {
       config.dns = buildSingboxAntiLeakDns(proxyGroupTag, addRuleSet);
@@ -1890,7 +1998,12 @@ function patchSingboxConfigObject(config) {
             toArray(r.query_type).includes('AAAA') &&
             !r.domain &&
             !r.domain_suffix &&
-            !r.rule_set
+            !r.domain_keyword &&
+            !r.domain_regex &&
+            !r.rule_set &&
+            !r.clash_mode &&
+            !r.outbound &&
+            !r.type
         );
         if (!hasAaaaGuard) {
           const insertAt = config.dns.rules.findIndex((r) => r?.action !== 'predefined');
@@ -1944,7 +2057,7 @@ function patchSingboxConfigObject(config) {
       delete config.route.geoip;
       delete config.route.geosite;
     }
-    if (config.ntp?.detour === 'DIRECT') {
+    if (isEmptyDirectOutbound(config.ntp?.detour)) {
       delete config.ntp.detour;
     }
 

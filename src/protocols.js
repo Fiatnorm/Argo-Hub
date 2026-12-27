@@ -481,7 +481,9 @@ export function buildRedactionContext(nodes = [], customDomains = []) {
     restoreEntries.push({ ph, real, type: 'secret' });
   }
 
-  const sortedSs2022 = [...ss2022Passwords.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+  const sortedSs2022 = [...ss2022Passwords.entries()].sort((a, b) =>
+    a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0
+  );
   let ss2022Idx = 1;
   for (const [real, method] of sortedSs2022) {
     const ph = buildSs2022PlaceholderKey(method, ss2022Idx++);
