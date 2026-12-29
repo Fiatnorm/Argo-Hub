@@ -69,16 +69,20 @@ const STUN_DOMAIN_REGEXES_SINGBOX = Object.freeze([
   '^(?:.+\\.)?stun\\.[^.]+\\.[^.]+(?:\\.[^.]+){0,2}$',
 ]);
 const GOOGLE_CN_DOMAIN_SUFFIXES = Object.freeze([
-  'services.googleapis.cn',
+  'googleapis.cn',
   'xn--ngstr-lra8j.com',
 ]);
 // Aligned with ACL4SSR-BypassCN/config/ACL4SSR_BypassCN_Base.yaml
 const CLASH_FAKEIP_FILTER = Object.freeze([
   'localhost',
   ...PRIVATE_DOMAIN_SUFFIXES.map((s) => `*.${s}`),
+  'localhost.ptlogin2.qq.com',
+  'localhost.sec.qq.com',
+  'localhost.work.weixin.qq.com',
   'geosite:private',
   'geosite:connectivity-check',
   ...CONNECTIVITY_AND_NTP_SUFFIXES.map((s) => `+.${s}`),
+  'time-ios.apple.com',
   ...NTP_DOMAIN_PATTERNS_CLASH,
   ...STUN_DOMAIN_PATTERNS_CLASH,
 ]);
@@ -903,7 +907,6 @@ function buildClashBaseOptionsBlock(eol = '\n', { enableCoreIpv6 = false } = {})
     'unified-delay: true',
     'tcp-concurrent: true',
     'find-process-mode: strict',
-    'global-client-fingerprint: chrome',
     '',
     'external-controller: 127.0.0.1:9090',
     'secret: ""',
@@ -931,6 +934,7 @@ function buildClashTunBlock(eol = '\n') {
     '    - 127.0.0.0/8',
     '    - 255.255.255.255/32',
     '    - 10.0.0.0/8',
+    '    - 100.64.0.0/10',
     '    - 172.16.0.0/12',
     '    - 192.168.0.0/16',
     '    - 169.254.0.0/16',
@@ -1103,7 +1107,8 @@ function ensureClashIpRulesNoResolve(lines) {
  * `ACL4SSR-BypassCN/config/ACL4SSR_BypassCN_Base.yaml`:
  * 1. Base options (`mixed-port: 7890`, `allow-lan: false`, `mode: rule`, `log-level: info`,
  *    `ipv6` auto-detected from proxy literal addresses, `unified-delay: true`, `tcp-concurrent: true`,
- *    `find-process-mode: strict`, `global-client-fingerprint: chrome`, `external-controller`, `secret`)
+ *    `find-process-mode: strict`, `external-controller`, `secret`; strips deprecated
+ *    `global-client-fingerprint` and conflicting `port`/`socks-port`/`bind-address`)
  *    and `profile:` (`store-selected: true`, `store-fake-ip: false`)
  * 2. `geodata-mode` / `geo-auto-update` / `geo-update-interval` / `geox-url` (only missing keys)
  * 3. `sniffer:`
@@ -1236,7 +1241,7 @@ function isSingboxConfigIncompatError(message = '') {
 export function patchSingboxConfig(rawJson) {
   let config;
   try {
-    config = JSON.parse(rawJson);
+    config = JSON.parse(String(rawJson ?? '').replace(/^\uFEFF/, ''));
   } catch {
     return rawJson;
   }
@@ -1501,7 +1506,7 @@ function buildSingboxAntiLeakDns(proxyGroupTag, addRuleSet) {
  * - Synthesizes standardized anti-DNS-leak FakeIP DNS (`dns-remote` 8.8.8.8 + `dns-remote-cf` 1.1.1.1,
  *   `dns-direct` 1.12.12.12 + `dns-direct-ali` 223.5.5.5, `dns-local`, IPv4-only `dns-fakeip`,
  *   `AAAA` predefined `NOERROR`, `final: 'dns-remote'`, `strategy: 'ipv4_only'`, and
- *   `route.default_domain_resolver: { server: 'dns-direct', strategy: 'ipv4_only' }`) when `dns`
+ *   `route.default_domain_resolver: { server: 'dns-direct', strategy: 'prefer_ipv4' }`) when `dns`
  *   is missing, empty, lacks a `fakeip` server, or lacks a remote upstream server
  * - On already-complete configs, strips `inet6_range` from `fakeip`, routes remote DNS servers through
  *   the active proxy selector instead of `DIRECT`, injects `AAAA` empty `NOERROR` before route rules,
@@ -1856,6 +1861,7 @@ function patchSingboxConfigObject(config) {
               server.inet4_range = legacyFakeIP.inet4_range;
             }
             delete server.inet6_range;
+            server.inet4_range ??= FAKEIP_RANGE_V4;
           }
           migratedServers.push(server);
         }
@@ -1949,7 +1955,7 @@ function patchSingboxConfigObject(config) {
       if (!existingResolverTag || !validServerTags.has(existingResolverTag)) {
         route.default_domain_resolver = {
           server: 'dns-direct',
-          strategy: 'ipv4_only',
+          strategy: 'prefer_ipv4',
         };
       }
       const cacheFile = ensureCacheFile();
@@ -1965,6 +1971,7 @@ function patchSingboxConfigObject(config) {
       for (const srv of config.dns.servers) {
         if (srv?.type === 'fakeip') {
           delete srv.inet6_range;
+          srv.inet4_range ??= FAKEIP_RANGE_V4;
         }
         if (isRemoteSingboxDnsServer(srv) && !srv.detour && proxyGroupTag) {
           srv.detour = proxyGroupTag;
@@ -1975,7 +1982,7 @@ function patchSingboxConfigObject(config) {
       if (route.default_domain_resolver === undefined && directCandidate) {
         route.default_domain_resolver = {
           server: directCandidate.tag,
-          strategy: 'ipv4_only',
+          strategy: 'prefer_ipv4',
         };
       }
 
@@ -2150,7 +2157,7 @@ async function callSubconverterBackend({
     if (target === 'singbox') {
       let parsed;
       try {
-        parsed = JSON.parse(body);
+        parsed = JSON.parse(body.replace(/^\uFEFF/, ''));
       } catch {
         throw new Error('返回内容不是有效的 Sing-Box JSON');
       }

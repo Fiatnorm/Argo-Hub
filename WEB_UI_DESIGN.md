@@ -1,6 +1,6 @@
 # Argo-Hub · 网页端设计规范
 
-本文档记录 **Argo-Hub（AGH）v2026.12.27.01** 订阅中心的视觉风格、排版布局、双语策略、提示文案、交互动效与移动端适配约定。
+本文档记录 **Argo-Hub（AGH）v2026.12.29.01** 订阅中心的视觉风格、排版布局、双语策略、提示文案、交互动效与移动端适配约定。
 
 ## 设计理念
 
@@ -58,7 +58,7 @@
 
 - `Open Cloudflare ↗` 在新标签页打开 `https://dash.cloudflare.com/`。
 - 检查时间位于操作按钮右侧（`检查时间 · HH:MM:SS` / `Checked at · HH:MM:SS`）。
-- 客户端全部 API 与探测请求统一使用基于 `AbortController` 的 `fetchWithTimeout`（15s 超时，无参 `abort()` 兼容旧版浏览器与 WebView），并通过 `sizeEpoch` 防止保存/重置配置后旧请求回写过期大小或状态快照；页面 `<head>` 声明 `referrer=no-referrer` 防止点击外链泄露访问路径。
+- 客户端全部 API 与探测请求统一使用基于 `AbortController` 的 `fetchWithTimeout`（15s 超时，无参 `abort()` 兼容旧版浏览器与 WebView），并通过 `sizeEpoch` 与 `try/finally` 防止保存/重置配置后旧请求回写过期大小、状态快照或导致 `Check again` 按钮永久禁用；页面 `<head>` 声明 `referrer=no-referrer` 防止点击外链泄露访问路径。
 
 ### 2. Config（配置页）
 

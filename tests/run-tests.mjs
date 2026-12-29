@@ -603,7 +603,7 @@ describe('Subconverter probe, fallback & QR generator', () => {
     assert.ok(/^unified-delay:\s*true$/m.test(patched));
     assert.ok(/^tcp-concurrent:\s*true$/m.test(patched));
     assert.ok(/^find-process-mode:\s*strict$/m.test(patched));
-    assert.ok(/^global-client-fingerprint:\s*chrome$/m.test(patched));
+    assert.ok(!/^global-client-fingerprint\s*:/m.test(patched));
     assert.ok(/^external-controller:\s*127\.0\.0\.1:9090$/m.test(patched));
     assert.ok(/^secret:\s*""$/m.test(patched));
     assert.ok(/^profile:\n\s+store-selected:\s*true\n\s+store-fake-ip:\s*false/m.test(patched));
@@ -612,12 +612,17 @@ describe('Subconverter probe, fallback & QR generator', () => {
     assert.ok(/^sniffer:\n\s+enable:\s*true/m.test(patched));
     assert.ok(/^tun:\n\s+enable:\s*false/m.test(patched));
     assert.ok(patched.includes('route-exclude-address:'));
+    assert.ok(patched.includes('    - 100.64.0.0/10'));
     assert.ok(/^dns:\n\s+enable:\s*true/m.test(patched));
     assert.ok(patched.includes('  ipv6: false'));
     assert.ok(patched.includes('  use-hosts: false'));
     assert.ok(patched.includes('enhanced-mode: fake-ip'));
     assert.ok(patched.includes('fake-ip-range: 198.18.0.0/15'));
     assert.ok(!patched.includes('fake-ip-range6:'));
+    assert.ok(patched.includes('"localhost.ptlogin2.qq.com"'));
+    assert.ok(patched.includes('"localhost.sec.qq.com"'));
+    assert.ok(patched.includes('"localhost.work.weixin.qq.com"'));
+    assert.ok(patched.includes('"time-ios.apple.com"'));
     assert.ok(patched.includes('"ntp.*.com"'));
     assert.ok(patched.includes('"+.stun.*.*"'));
     assert.ok(patched.includes('"+.stun.*.*.*"'));
@@ -647,7 +652,7 @@ describe('Subconverter probe, fallback & QR generator', () => {
     assert.ok(patched.includes('"https://1.12.12.12/dns-query#DIRECT"'));
     assert.ok(patched.includes('"https://223.5.5.5/dns-query#DIRECT"'));
     assert.ok(patched.includes('"geosite:category-anticensorship":'));
-    assert.ok(patched.includes('"+.services.googleapis.cn,+.xn--ngstr-lra8j.com":'));
+    assert.ok(patched.includes('"+.googleapis.cn,+.xn--ngstr-lra8j.com":'));
     assert.ok(patched.includes('"geosite:private":'));
     assert.ok(patched.includes('"+.lan,+.local,+.localdomain,+.localhost,+.home.arpa,localhost":'));
     assert.ok(patched.includes('"geosite:cn,geolocation-cn":'));
@@ -739,6 +744,7 @@ describe('Subconverter probe, fallback & QR generator', () => {
       'socks-port: 7891',
       'allow-lan: true',
       'bind-address: "*"',
+      'global-client-fingerprint: chrome',
       'ipv6: false',
       'mode: Rule',
       'log-level: info',
@@ -774,6 +780,7 @@ describe('Subconverter probe, fallback & QR generator', () => {
     assert.ok(!/^port:/m.test(fixedLeaky));
     assert.ok(!/^socks-port:/m.test(fixedLeaky));
     assert.ok(!/^bind-address:/m.test(fixedLeaky));
+    assert.ok(!/^global-client-fingerprint:/m.test(fixedLeaky));
     assert.ok(/^mixed-port:\s*7890$/m.test(fixedLeaky));
     assert.ok(/^allow-lan:\s*false$/m.test(fixedLeaky));
     assert.ok(!fixedLeaky.includes('119.29.29.29'));
@@ -1173,7 +1180,7 @@ describe('Subconverter probe, fallback & QR generator', () => {
     assert.equal(patched.dns.strategy, 'ipv4_only');
     assert.deepEqual(patched.route.default_domain_resolver, {
       server: 'dns-direct',
-      strategy: 'ipv4_only',
+      strategy: 'prefer_ipv4',
     });
     assert.equal(patched.experimental.cache_file.enabled, true);
     assert.equal(patched.experimental.cache_file.store_fakeip, false);
@@ -1258,6 +1265,15 @@ describe('Subconverter probe, fallback & QR generator', () => {
     const acRs = patched.route.rule_set.find((r) => r.tag === 'geosite-category-anticensorship');
     assert.ok(acRs.url.includes('testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@sing/geo/geosite/category-anticensorship.srs'));
     assert.equal(acRs.download_detour, '🚀 节点选择');
+    // Google CN rule covers full googleapis.cn suffix
+    assert.ok(
+      patched.dns.rules.some(
+        (r) =>
+          Array.isArray(r.domain_suffix) &&
+          r.domain_suffix.includes('googleapis.cn') &&
+          r.server === 'dns-remote'
+      )
+    );
 
     // TUN sniff & hijack-dns ensured (no eager resolve rule -> AsIs domain handling)
     assert.equal(patched.route.rules[0].action, 'sniff');
@@ -1309,7 +1325,7 @@ describe('Subconverter probe, fallback & QR generator', () => {
     assert.equal(patchedAlias.dns.final, 'alias-remote');
     assert.deepEqual(patchedAlias.route.default_domain_resolver, {
       server: 'dns-direct',
-      strategy: 'ipv4_only',
+      strategy: 'prefer_ipv4',
     });
     assert.equal(
       patchedAlias.dns.servers.find((s) => s.type === 'fakeip').inet6_range,
@@ -1353,6 +1369,22 @@ describe('Subconverter probe, fallback & QR generator', () => {
           !r.rule_set
       )
     );
+
+    // UTF-8 BOM JSON and inet6-only fakeip server are repaired safely (no empty fakeip server left)
+    const v6OnlyFakeip = {
+      outbounds: [{ type: 'selector', tag: 'PROXY', outbounds: ['DIRECT'] }],
+      dns: {
+        servers: [
+          { tag: 'dns-remote', type: 'https', server: '8.8.8.8', detour: 'PROXY' },
+          { tag: 'dns-direct', type: 'https', server: '223.5.5.5' },
+          { tag: 'dns-fakeip', type: 'fakeip', inet6_range: 'fc00::/18' },
+        ],
+      },
+    };
+    const patchedBom = JSON.parse(patchSingboxConfig('\uFEFF' + JSON.stringify(v6OnlyFakeip)));
+    const repairedFakeip = patchedBom.dns.servers.find((s) => s.type === 'fakeip');
+    assert.equal(repairedFakeip.inet6_range, undefined);
+    assert.equal(repairedFakeip.inet4_range, '198.18.0.0/15');
   });
 
   it('generates valid QR matrix & SVG', () => {

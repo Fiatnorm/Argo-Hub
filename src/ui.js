@@ -1435,104 +1435,109 @@ async function checkStatus() {
   let meta = null;
   let metaError = '';
   try {
-    const metaRes = await fetchWithTimeout('api/meta', { cache: 'no-store' }, 15000);
-    meta = await metaRes.json();
-    if (!metaRes.ok || !meta.ok) {
-      metaError = (meta && meta.error) || ('HTTP ' + metaRes.status);
-    } else {
-      currentState.kvBound = Boolean(meta.kvBound);
-      currentState.kvHasConfig = Boolean(meta.kvHasConfig);
-      updateKvStateUI();
-      syncReadiness(meta);
-    }
-  } catch (err) {
-    metaError =
-      err?.name === 'TimeoutError' || err?.name === 'AbortError'
-        ? 'Timeout'
-        : err?.message || 'Network error';
-  }
-
-  const probes = [
-    ['raw', 'raw'],
-    ['base64', 'base64'],
-    ['clash', 'clash'],
-    ['sing-box', 'sing-box'],
-    ['auto', 'auto'],
-    ['Config', 'api/config'],
-    ['QR', 'auto-qr.svg'],
-  ];
-
-  const probeResults = await Promise.all(
-    probes.map(async ([label, path]) => {
-      try {
-        const res = await fetchWithTimeout(path, { cache: 'no-store' }, 15000);
-        if (path === 'api/config') {
-          if (!res.ok) throw Error('HTTP ' + res.status);
-          const data = await res.json();
-          if (!data || !data.ok) throw Error((data && data.error) || 'Invalid config');
-          if (!data.kvBound) throw Error('KV unbound');
-          if (!data.subsUnlocked) throw Error('Incomplete');
-          return { label, state: 'ok', ok: true };
-        }
-        const body = await res.text();
-        if (!res.ok) {
-          let msg = body;
-          try {
-            const parsed = JSON.parse(body);
-            if (parsed && parsed.error) msg = parsed.error;
-          } catch {}
-          throw Error('HTTP ' + res.status + (msg ? ' · ' + msg.slice(0, 120) : ''));
-        }
-        if (!body.trim()) throw Error('Empty response');
-        if (path === 'raw') {
-          if (!body.trim().split(/\\r?\\n/).every((l) => /^(vless|vmess|trojan|ss):\\/\\//.test(l))) {
-            throw Error('Invalid raw node URI');
-          }
-          if (epoch === sizeEpoch) setSizeCell('raw', measureBytes(body));
-        }
-        if (path === 'base64') {
-          if (!/^(vless|vmess|trojan|ss):\\/\\//.test(atob(body.trim()))) {
-            throw Error('Invalid Base64');
-          }
-          if (epoch === sizeEpoch) setSizeCell('base64', measureBytes(body));
-        }
-        if (path === 'sing-box') {
-          const data = JSON.parse(body);
-          if (!Array.isArray(data.outbounds)) throw Error('Invalid outbounds');
-          if (epoch === sizeEpoch) setSizeCell('sing-box', measureBytes(body));
-        }
-        if (path === 'clash') {
-          if (!/^proxies:/m.test(body)) throw Error('Invalid Clash YAML');
-          if (epoch === sizeEpoch) setSizeCell('clash', measureBytes(body));
-        }
-        if (path === 'auto-qr.svg' && !body.includes('<svg')) {
-          throw Error('Invalid SVG');
-        }
-        return { label, state: 'ok', ok: true };
-      } catch (err) {
-        return {
-          label,
-          state: 'error',
-          ok: false,
-          reason:
-            err?.name === 'TimeoutError' || err?.name === 'AbortError'
-              ? 'Timeout'
-              : err?.message || 'Network error',
-        };
+    try {
+      const metaRes = await fetchWithTimeout('api/meta', { cache: 'no-store' }, 15000);
+      meta = await metaRes.json();
+      if (!metaRes.ok || !meta.ok) {
+        metaError = (meta && meta.error) || ('HTTP ' + metaRes.status);
+      } else {
+        currentState.kvBound = Boolean(meta.kvBound);
+        currentState.kvHasConfig = Boolean(meta.kvHasConfig);
+        updateKvStateUI();
+        syncReadiness(meta);
       }
-    })
-  );
-  if (epoch !== sizeEpoch) {
-    return;
-  }
-  if (probeResults.slice(0, 4).every((r) => r.ok)) {
-    sizesLoaded = true;
-  }
+    } catch (err) {
+      metaError =
+        err?.name === 'TimeoutError' || err?.name === 'AbortError'
+          ? 'Timeout'
+          : err?.message || 'Network error';
+    }
 
-  lastStatusSnapshot = { meta, metaError, probeResults, checkedAt: new Date() };
-  renderStatusSnapshot(lastStatusSnapshot);
-  checkRunning = false;
-  recheckBtn.disabled = false;
+    const probes = [
+      ['raw', 'raw'],
+      ['base64', 'base64'],
+      ['clash', 'clash'],
+      ['sing-box', 'sing-box'],
+      ['auto', 'auto'],
+      ['Config', 'api/config'],
+      ['QR', 'auto-qr.svg'],
+    ];
+
+    const probeResults = await Promise.all(
+      probes.map(async ([label, path]) => {
+        try {
+          const res = await fetchWithTimeout(path, { cache: 'no-store' }, 15000);
+          if (path === 'api/config') {
+            if (!res.ok) throw Error('HTTP ' + res.status);
+            const data = await res.json();
+            if (!data || !data.ok) throw Error((data && data.error) || 'Invalid config');
+            if (!data.kvBound) throw Error('KV unbound');
+            if (!data.subsUnlocked) throw Error('Incomplete');
+            return { label, state: 'ok', ok: true };
+          }
+          const body = await res.text();
+          if (!res.ok) {
+            let msg = body;
+            try {
+              const parsed = JSON.parse(body);
+              if (parsed && parsed.error) msg = parsed.error;
+            } catch {}
+            throw Error('HTTP ' + res.status + (msg ? ' · ' + msg.slice(0, 120) : ''));
+          }
+          if (!body.trim()) throw Error('Empty response');
+          if (path === 'raw') {
+            if (!body.trim().split(/\\r?\\n/).every((l) => /^(vless|vmess|trojan|ss):\\/\\//.test(l))) {
+              throw Error('Invalid raw node URI');
+            }
+            if (epoch === sizeEpoch) setSizeCell('raw', measureBytes(body));
+          }
+          if (path === 'base64') {
+            if (!/^(vless|vmess|trojan|ss):\\/\\//.test(atob(body.trim()))) {
+              throw Error('Invalid Base64');
+            }
+            if (epoch === sizeEpoch) setSizeCell('base64', measureBytes(body));
+          }
+          if (path === 'sing-box') {
+            const data = JSON.parse(body);
+            if (!Array.isArray(data.outbounds)) throw Error('Invalid outbounds');
+            if (epoch === sizeEpoch) setSizeCell('sing-box', measureBytes(body));
+          }
+          if (path === 'clash') {
+            if (!/^proxies:/m.test(body)) throw Error('Invalid Clash YAML');
+            if (epoch === sizeEpoch) setSizeCell('clash', measureBytes(body));
+          }
+          if (path === 'auto-qr.svg' && !body.includes('<svg')) {
+            throw Error('Invalid SVG');
+          }
+          return { label, state: 'ok', ok: true };
+        } catch (err) {
+          return {
+            label,
+            state: 'error',
+            ok: false,
+            reason:
+              err?.name === 'TimeoutError' || err?.name === 'AbortError'
+                ? 'Timeout'
+                : err?.message || 'Network error',
+          };
+        }
+      })
+    );
+    if (epoch !== sizeEpoch) {
+      return;
+    }
+    if (probeResults.slice(0, 4).every((r) => r.ok)) {
+      sizesLoaded = true;
+    }
+
+    lastStatusSnapshot = { meta, metaError, probeResults, checkedAt: new Date() };
+    renderStatusSnapshot(lastStatusSnapshot);
+  } finally {
+    if (epoch === sizeEpoch) {
+      checkRunning = false;
+      recheckBtn.disabled = false;
+    }
+  }
 }
 
 document.getElementById('recheck').onclick = checkStatus;
