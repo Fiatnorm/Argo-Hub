@@ -635,6 +635,16 @@ const WORDS = {
     missingLabel: '未配置',
     lockedLabel: '锁定',
     rawSkippedWarn: '跳过无效 {n} 条',
+    errHtmlPage: '返回了 HTML 错误页',
+    errBadGateway: '上游网关错误',
+    errUnavailable: '服务暂不可用',
+    errGatewayTimeout: '上游响应超时',
+    errCfOrigin: 'Cloudflare 源站异常',
+    errWorkerLimit: 'Worker 资源或 CPU 超限',
+    errWorkerException: 'Worker 运行异常',
+    errRuleMissingVal: '规则模板含空值或无效路由规则（不兼容 Sing-Box）',
+    errGroupIncompat: '规则模板含不兼容的策略组类型',
+    errRegexBroken: '规则模板含损坏的正则规则',
   },
   en: {
     labelRawUrl: 'Node Source URL',
@@ -701,6 +711,16 @@ const WORDS = {
     missingLabel: 'Missing',
     lockedLabel: 'Locked',
     rawSkippedWarn: 'skipped {n}',
+    errHtmlPage: 'HTML error page returned',
+    errBadGateway: 'Upstream bad gateway',
+    errUnavailable: 'Service unavailable',
+    errGatewayTimeout: 'Gateway timeout',
+    errCfOrigin: 'Cloudflare origin error',
+    errWorkerLimit: 'Worker resource or CPU limit exceeded',
+    errWorkerException: 'Worker runtime exception',
+    errRuleMissingVal: 'Config contains invalid/empty routing rule for Sing-Box',
+    errGroupIncompat: 'Config contains incompatible proxy-group type',
+    errRegexBroken: 'Config contains broken regex rule',
   }
 };
 
@@ -1396,6 +1416,52 @@ function renderStatusSnapshot({ meta, metaError, probeResults, checkedAt }) {
     tr('checked') + ' · ' + checkedAt.toLocaleTimeString(lang === 'zh' ? 'zh-CN' : 'en-GB');
 }
 
+function formatProbeError(status, body) {
+  let raw = String(body || '').trim();
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && parsed.error) raw = String(parsed.error).trim();
+  } catch {}
+  const rules = [
+    [/worker exceeded resource|exceeded cpu time|\\b1102\\b/i, 'errWorkerLimit'],
+    [/worker threw exception|\\b1101\\b/i, 'errWorkerException'],
+    [/routing rule is missing its value/i, 'errRuleMissingVal'],
+    [/proxy-group type has no equivalent|no equivalent selector or urltest/i, 'errGroupIncompat'],
+    [/error.*parsing.*regexp|opening parenthesis without closing/i, 'errRegexBroken'],
+  ];
+  const isHtml =
+    /^<!doctype\\s+html/i.test(raw) ||
+    /^<html[\\s>]/i.test(raw) ||
+    (/<html[\\s>]/i.test(raw.slice(0, 400)) && /<(?:head|title|body)[\\s>]/i.test(raw));
+  if (isHtml) {
+    const titleMatch = raw.match(/<title[^>]*>([\\s\\S]*?)<\\/title>/i);
+    const title = titleMatch
+      ? titleMatch[1]
+          .replace(/<[^>]+>/g, '')
+          .replace(/&lt;/gi, '<')
+          .replace(/&gt;/gi, '>')
+          .replace(/&quot;/gi, '"')
+          .replace(/&#39;/g, "'")
+          .replace(/&amp;/gi, '&')
+          .replace(/\\s+/g, ' ')
+          .trim()
+          .slice(0, 80)
+      : '';
+    const hit = title ? rules.find(([re]) => re.test(title)) : null;
+    if (hit) return 'HTTP ' + status + ' · ' + tr(hit[1]) + ' (' + title + ')';
+    if (title) return 'HTTP ' + status + ' · ' + title;
+    if (status === 502) return 'HTTP 502 · ' + tr('errBadGateway') + ' (' + tr('errHtmlPage') + ')';
+    if (status === 503) return 'HTTP 503 · ' + tr('errUnavailable');
+    if (status === 504) return 'HTTP 504 · ' + tr('errGatewayTimeout');
+    if (status >= 520 && status <= 527) return 'HTTP ' + status + ' · ' + tr('errCfOrigin');
+    return 'HTTP ' + status + ' · ' + tr('errHtmlPage');
+  }
+  const compact = raw.replace(/\\s+/g, ' ').slice(0, 120);
+  const hit = rules.find(([re]) => re.test(compact));
+  if (hit) return 'HTTP ' + status + ' · ' + tr(hit[1]) + ' (' + compact + ')';
+  return 'HTTP ' + status + (compact ? ' · ' + compact : '');
+}
+
 async function checkStatus() {
   if (currentState.startupLocked) {
     renderStartupLockedStatus();
@@ -1477,12 +1543,7 @@ async function checkStatus() {
           }
           const body = await res.text();
           if (!res.ok) {
-            let msg = body;
-            try {
-              const parsed = JSON.parse(body);
-              if (parsed && parsed.error) msg = parsed.error;
-            } catch {}
-            throw Error('HTTP ' + res.status + (msg ? ' · ' + msg.slice(0, 120) : ''));
+            throw Error(formatProbeError(res.status, body));
           }
           if (!body.trim()) throw Error('Empty response');
           if (path === 'raw') {

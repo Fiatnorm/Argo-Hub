@@ -270,6 +270,21 @@ export function getSubconverterCandidates(preferredBackend) {
 }
 
 /**
+ * Check whether a text payload looks like an HTML document (including comment-prefixed pages).
+ * @param {string} text
+ * @returns {boolean}
+ */
+function isHtmlDocument(text) {
+  const trimmed = String(text ?? '').replace(/^\uFEFF/, '').trim();
+  if (!trimmed) return false;
+  return (
+    /^<!doctype\s+html/i.test(trimmed) ||
+    /^<html[\s>]/i.test(trimmed) ||
+    (/<html[\s>]/i.test(trimmed.slice(0, 400)) && /<(?:head|title|body)[\s>]/i.test(trimmed))
+  );
+}
+
+/**
  * Probe a single subconverter backend via `/version` endpoint.
  * @param {string} backend
  * @param {{ fetchImpl?: typeof fetch, timeoutMs?: number }} [options]
@@ -318,7 +333,7 @@ export async function checkSubconverterBackend(
     const text = SUBCONVERTER_TEXT_DECODER.decode(textBuffer).trim();
     const latencyMs = Date.now() - start;
 
-    if (!text || /^<!doctype\s+html/i.test(text) || /^<html[\s>]/i.test(text)) {
+    if (!text || isHtmlDocument(text)) {
       return {
         backend: normalized,
         ok: false,
@@ -592,7 +607,7 @@ function stripYamlComment(line) {
 function findYamlTopLevelSection(lines, key) {
   const blockRe = new RegExp(`^${key}:\\s*(?:#.*)?$`);
   const flowStartRe = new RegExp(`^${key}:\\s*\\{`);
-  const nullScalarRe = new RegExp(`^${key}:\\s*(?:null|~)\\s*(?:#.*)?$`, 'i');
+  const nullScalarRe = new RegExp(`^${key}:\\s*(?:null|~|""|'')\\s*(?:#.*)?$`, 'i');
   let startIdx = -1;
   for (let i = 0; i < lines.length; i++) {
     if (flowStartRe.test(lines[i])) {
@@ -1201,8 +1216,8 @@ export function patchClashConfig(rawYaml) {
  * @param {string} body
  */
 function validateClashResponseBody(body) {
-  const trimmed = String(body || '').trim();
-  if (/^<!doctype\s+html/i.test(trimmed) || /^<html[\s>]/i.test(trimmed)) {
+  const trimmed = String(body || '').replace(/^\uFEFF/, '').trim();
+  if (isHtmlDocument(trimmed)) {
     throw new Error('返回了 HTML 网页而非 Clash YAML');
   }
   if (!/^proxies\s*:/m.test(trimmed)) {
@@ -1990,7 +2005,7 @@ function patchSingboxConfigObject(config) {
         const currentFinalServer = config.dns.final
           ? config.dns.servers.find((s) => s?.tag === config.dns.final)
           : null;
-        if (!config.dns.final || isDomesticSingboxDnsServer(currentFinalServer)) {
+        if (!currentFinalServer || isDomesticSingboxDnsServer(currentFinalServer)) {
           config.dns.final = remoteCandidate.tag;
         }
       }
@@ -2094,6 +2109,98 @@ function patchSingboxConfigObject(config) {
 }
 
 /**
+ * Declarative table of known upstream / subconverter error patterns.
+ * Append new `{ match, message }` entries here as new error signatures are discovered.
+ */
+const SUBCONVERTER_ERROR_RULES = Object.freeze([
+  {
+    match: /proxy-group type has no equivalent|no equivalent selector or urltest/i,
+    message: '规则模板包含目标内核不支持的策略组类型',
+  },
+  {
+    match: /routing rule is missing its value/i,
+    message: '规则模板含空值或无效路由规则（不兼容 Sing-Box 转换）',
+  },
+  {
+    match: /no nodes were found|no valid nodes/i,
+    message: '未识别到有效节点',
+  },
+  {
+    match: /error.*(?:downloading|fetching).*config|failed to fetch.*config|cannot download.*config/i,
+    message: '转换后端拉取远程规则模板失败',
+  },
+  {
+    match: /error.*parsing.*regexp|opening parenthesis without closing/i,
+    message: '规则模板含损坏的正则规则（例如含逗号的 DOMAIN-REGEX）',
+  },
+  {
+    match: /exceeded cpu time|worker exceeded resource|\b1102\b/i,
+    message: 'Worker CPU 或资源超限',
+  },
+  {
+    match: /worker threw exception|\b1101\b/i,
+    message: 'Worker 运行异常',
+  },
+  {
+    match: /bad gateway/i,
+    message: '上游网关错误（Bad Gateway）',
+  },
+  {
+    match: /gateway time-?out/i,
+    message: '上游网关超时（Gateway Timeout）',
+  },
+]);
+
+/**
+ * Extract a concise `<title>` text from an HTML error page without exposing markup.
+ * @param {string} html
+ * @returns {string}
+ */
+function extractHtmlErrorTitle(html) {
+  const match = String(html || '').match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  if (!match) return '';
+  return match[1]
+    .replace(/<[^>]+>/g, '')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/gi, '&')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 80);
+}
+
+/**
+ * Format an upstream HTTP error response body into a concise, human-readable message.
+ * Strips HTML error-page boilerplate (e.g. Cloudflare / Nginx 502 pages), extracts `<title>`
+ * when available, and matches known error rules while keeping short raw clues for debugging.
+ * @param {number} status
+ * @param {string} body
+ * @returns {string}
+ */
+export function formatUpstreamErrorSnippet(status, body) {
+  const trimmed = String(body ?? '').trim();
+  if (!trimmed) return '';
+
+  if (isHtmlDocument(trimmed)) {
+    const title = extractHtmlErrorTitle(trimmed);
+    const matched = title ? SUBCONVERTER_ERROR_RULES.find((r) => r.match.test(title)) : null;
+    if (matched) return `${matched.message}（${title}）`;
+    if (title) return `${title}（HTML 错误页）`;
+    if (status === 502) return '上游网关错误（HTML 错误页）';
+    if (status === 503) return '上游服务暂不可用（HTML 错误页）';
+    if (status === 504) return '上游响应超时（HTML 错误页）';
+    if (status >= 520 && status <= 527) return `Cloudflare 源站连接异常（HTTP ${status}）`;
+    return '返回了 HTML 错误页';
+  }
+
+  const compact = trimmed.replace(/\s+/g, ' ').slice(0, 160);
+  const matched = SUBCONVERTER_ERROR_RULES.find((r) => r.match.test(compact));
+  return matched ? `${matched.message}（${compact}）` : compact;
+}
+
+/**
  * Call a single subconverter backend URL and validate its response.
  * @param {{
  *   backend: string,
@@ -2144,7 +2251,7 @@ async function callSubconverterBackend({
     const bodyBuffer = await readResponseBufferWithLimit(response, MAX_CONVERTED_RESPONSE_BYTES);
     const body = SUBCONVERTER_TEXT_DECODER.decode(bodyBuffer);
     if (!response.ok) {
-      const snippet = body.trim().slice(0, 160);
+      const snippet = formatUpstreamErrorSnippet(response.status, body);
       throw new Error(
         `HTTP ${response.status}${snippet ? `: ${snippet}` : ''}`
       );

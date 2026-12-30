@@ -35,6 +35,7 @@ import {
   buildSubconverterUrl,
   checkSubconverterBackend,
   detectAdaptiveFormat,
+  formatUpstreamErrorSnippet,
   isSubconverterClientRequest,
   patchClashConfig,
   patchSingboxConfig,
@@ -576,6 +577,49 @@ describe('Subconverter probe, fallback & QR generator', () => {
     });
     assert.equal(hugeCheck.ok, false);
     assert.ok(hugeCheck.error.includes('响应体积过大'));
+
+    // Upstream HTML & known plain-text error formatting strips HTML boilerplate cleanly
+    const cfHtml =
+      '<!DOCTYPE html><!--[if lt IE 7]><html class="no-js ie6"><head><title>example.com | 502: Bad gateway</title></head></html>';
+    const formattedCf = formatUpstreamErrorSnippet(502, cfHtml);
+    assert.ok(!formattedCf.includes('<!DOCTYPE'));
+    assert.ok(formattedCf.includes('Bad gateway'));
+    assert.ok(
+      formatUpstreamErrorSnippet(503, '<html><body>down</body></html>').includes('HTML 错误页')
+    );
+    assert.ok(
+      formatUpstreamErrorSnippet(400, 'target=singbox: routing rule is missing its value.').includes(
+        '不兼容 Sing-Box 转换'
+      )
+    );
+    assert.ok(
+      formatUpstreamErrorSnippet(400, 'target=singbox: routing rule is missing its value.').includes(
+        'routing rule is missing its value'
+      )
+    );
+    assert.equal(
+      formatUpstreamErrorSnippet(500, 'unexpected\n  upstream\tfailure'),
+      'unexpected upstream failure'
+    );
+    assert.ok(
+      formatUpstreamErrorSnippet(502, '<html><title>a &amp;lt;b&amp;gt;</title></html>').includes(
+        'a &lt;b&gt;'
+      )
+    );
+    assert.ok(
+      formatUpstreamErrorSnippet(500, 'Error 1102: limit exceeded').includes('Worker CPU 或资源超限')
+    );
+    assert.ok(
+      formatUpstreamErrorSnippet(500, 'Error 1101: exception').includes('Worker 运行异常')
+    );
+    const commentHtmlCheck = await checkSubconverterBackend('https://comment-html.test', {
+      fetchImpl: async () =>
+        new Response('<!-- cf --><html><head><title>Bad</title></head><body>x</body></html>', {
+          status: 200,
+        }),
+    });
+    assert.equal(commentHtmlCheck.ok, false);
+    assert.equal(commentHtmlCheck.error, '返回非 subconverter 响应');
   });
 
   it('hot-patches Clash/Mihomo YAML with anti-DNS-leak FakeIP template and IPv6 detection', () => {
@@ -864,6 +908,11 @@ describe('Subconverter probe, fallback & QR generator', () => {
     const fixedNullDns = patchClashConfig(nullDnsYaml);
     assert.equal((fixedNullDns.match(/^dns:/gm) || []).length, 1);
     assert.ok(fixedNullDns.includes('enhanced-mode: fake-ip'));
+
+    const emptyQuotedDns = 'dns: ""\nproxies:\n  - name: n1\n';
+    const fixedEmptyQuotedDns = patchClashConfig(emptyQuotedDns);
+    assert.equal((fixedEmptyQuotedDns.match(/^dns:/gm) || []).length, 1);
+    assert.ok(fixedEmptyQuotedDns.includes('enhanced-mode: fake-ip'));
 
     // Valid anti-leak flow dns: block must NOT falsely match direct-nameserver IPs as default nameserver
     const validFlowAntiLeak = [
@@ -1371,6 +1420,22 @@ describe('Subconverter probe, fallback & QR generator', () => {
     );
 
     // UTF-8 BOM JSON and inet6-only fakeip server are repaired safely (no empty fakeip server left)
+    const danglingFinalSb = {
+      outbounds: [{ type: 'selector', tag: 'PROXY', outbounds: ['DIRECT'] }],
+      dns: {
+        final: 'dns_block',
+        servers: [
+          { tag: 'dns_block', address: 'rcode://refused' },
+          { tag: 'dns-remote', type: 'https', server: '8.8.8.8', detour: 'PROXY' },
+          { tag: 'dns-direct', type: 'https', server: '223.5.5.5' },
+          { tag: 'dns-fakeip', type: 'fakeip', inet4_range: '198.18.0.0/15' },
+        ],
+        rules: [],
+      },
+    };
+    const patchedDanglingFinal = JSON.parse(patchSingboxConfig(JSON.stringify(danglingFinalSb)));
+    assert.equal(patchedDanglingFinal.dns.final, 'dns-remote');
+
     const v6OnlyFakeip = {
       outbounds: [{ type: 'selector', tag: 'PROXY', outbounds: ['DIRECT'] }],
       dns: {
@@ -1904,7 +1969,7 @@ describe('Worker integration tests (AGH / Argo-Hub)', () => {
           return new Response('<html><body>Bad Gateway</body></html>', { status: 200 });
         }
         if (urlStr.startsWith('https://url.v1.mk/sub?')) {
-          return new Response('mode: Rule\nproxies:\n  - name: ok\n', { status: 200 });
+          return new Response('\uFEFFmode: Rule\nproxies:\n  - name: ok\n', { status: 200 });
         }
         return new Response('Not Found', { status: 404 });
       },
@@ -2050,6 +2115,7 @@ describe('Worker integration tests (AGH / Argo-Hub)', () => {
     assert.ok(html.includes('VLESS · VMess · Trojan · XHTTP · SS'));
     assert.ok(html.includes("type === 'reload'"));
     assert.ok(html.includes('fetchWithTimeout'));
+    assert.ok(html.includes('formatProbeError'));
     assert.ok(html.includes('lastStatusSnapshot'));
     assert.ok(html.includes("e.key === 'Escape'"));
     assert.ok(!html.includes('sizeCache'));
